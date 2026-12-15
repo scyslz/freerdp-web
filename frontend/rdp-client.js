@@ -2094,6 +2094,14 @@ export class RDPClient {
         this._lockState = { capsLock: null, numLock: null, scrollLock: null };
         this._browserLockState = null;  // Last state observed from a key event
         this._lockStateFromRemote = false;
+
+        // Seamless clipboard state (local -> remote). Browsers cannot observe
+        // the system clipboard outside a user gesture, so we use in-page copy
+        // events + a throttled read on focus, with dedup and loop prevention.
+        this._lastPushedClipboard = null;   // Last text we sent to the remote
+        this._lastRemoteClipboard = null;   // Last text the remote wrote locally
+        this._clipboardSyncAt = 0;          // Throttle timestamp
+        this._clipboardSyncing = false;
         
         // Event callbacks
         this._eventHandlers = {};
@@ -2961,6 +2969,19 @@ export class RDPClient {
             }
         };
         window.addEventListener('focus', this._windowFocusHandler);
+
+        // Seamless clipboard: in-page copy/cut events carry the selected text
+        // directly (no permission needed), and focus/visibility changes trigger
+        // a throttled, best-effort read of the system clipboard.
+        this._clipboardCopyHandler = (e) => this._handleLocalCopyEvent(e);
+        this._shadow.addEventListener('copy', this._clipboardCopyHandler);
+        this._shadow.addEventListener('cut', this._clipboardCopyHandler);
+        this._clipboardFocusHandler = () => this._maybeAutoPushClipboard('focus');
+        this._clipboardVisibilityHandler = () => {
+            if (!document.hidden) this._maybeAutoPushClipboard('visible');
+        };
+        window.addEventListener('focus', this._clipboardFocusHandler);
+        document.addEventListener('visibilitychange', this._clipboardVisibilityHandler);
         
         // Virtual keyboard events
         this._setupVirtualKeyboard();
@@ -3645,6 +3666,10 @@ export class RDPClient {
         window.removeEventListener('focus', this._windowFocusHandler);
         window.removeEventListener('keydown', this._windowKeyDownCapture, { capture: true });
         window.removeEventListener('keyup', this._windowKeyUpCapture, { capture: true });
+        this._shadow.removeEventListener('copy', this._clipboardCopyHandler);
+        this._shadow.removeEventListener('cut', this._clipboardCopyHandler);
+        window.removeEventListener('focus', this._clipboardFocusHandler);
+        document.removeEventListener('visibilitychange', this._clipboardVisibilityHandler);
         if (navigator.keyboard?.unlock) navigator.keyboard.unlock().catch(() => {});
         this._pressedKeys.clear();
         this._shadow.innerHTML = '';
@@ -4445,10 +4470,9 @@ export class RDPClient {
                 this._toast('Clipboard is empty', 'error');
                 return false;
             }
-            this._sendMessage({ type: 'clipboard', text });
-            const chars = Array.from(text).length;
-            this._toast(`Pasted ${chars} char${chars === 1 ? '' : 's'} to remote`, 'success');
-            this._emit('clipboardPush', { text, chars });
+            const limited = text.slice(0, 1024 * 1024);
+            this._sendClipboardText(limited, 'manual');
+            this._toast(`Pasted ${Array.from(limited).length} char${Array.from(limited).length === 1 ? '' : 's'} to remote`, 'success');
             return true;
         } catch (err) {
             console.warn('[RDPClient] Clipboard push failed:', err.message);
@@ -4457,8 +4481,82 @@ export class RDPClient {
         }
     }
 
+    // --------------------------------------------------
+    // PRIVATE: SEAMLESS CLIPBOARD (local -> remote)
+    // --------------------------------------------------
+
+    /** True when a Ctrl+C/Ctrl+X was forwarded to the remote (so the local
+     * copy/cut event must NOT also push that text - it belongs to the remote). */
+    _remoteCopyInProgress() {
+        const held = this._pressedKeys;
+        return !!(held && (held.has('KeyC') || held.has('KeyX')) && this._isConnected);
+    }
+
+    /**
+     * In-page copy/cut handler. Uses the event's own selection (works without
+     * any clipboard permission). We skip when the keystroke was forwarded to
+     * the remote, so a remote Ctrl+C is not mistaken for a local copy.
+     */
+    _handleLocalCopyEvent(e) {
+        if (!this._isConnected) return;
+        if (this._remoteCopyInProgress()) return;
+        let text = '';
+        try {
+            const sel = this._shadow.getSelection?.() || window.getSelection?.();
+            text = sel ? sel.toString() : '';
+        } catch {}
+        if (!text || typeof text !== 'string') return;
+        text = text.slice(0, 1024 * 1024);
+        if (text === this._lastPushedClipboard || text === this._lastRemoteClipboard) return;
+        this._sendClipboardText(text, 'copy');
+    }
+
+    /**
+     * Best-effort automatic sync on focus/visibility. Unlike copy events this
+     * needs navigator.clipboard.readText (secure context + permission). Failure
+     * is silent (no error toast) and we throttle to at most once per 750ms to
+     * avoid hammering the permission prompt or the clipboard API.
+     */
+    async _maybeAutoPushClipboard(reason) {
+        if (!this._isConnected || this._clipboardSyncing) return;
+        const now = Date.now();
+        if (now - this._clipboardSyncAt < 750) return;
+        this._clipboardSyncAt = now;
+        if (!navigator.clipboard?.readText) return;
+        this._clipboardSyncing = true;
+        try {
+            const text = await navigator.clipboard.readText();
+            if (typeof text !== 'string' || !text) return;
+            const limited = text.slice(0, 1024 * 1024);
+            // Loop guard: don't echo back text the remote just wrote locally.
+            if (limited === this._lastRemoteClipboard) return;
+            if (limited === this._lastPushedClipboard) return;
+            this._sendClipboardText(limited, reason);
+        } catch {
+            // Silent degradation: no permission, insecure context, or empty
+            // clipboard. Manual button remains available.
+        } finally {
+            this._clipboardSyncing = false;
+        }
+    }
+
+    /** Send text to the remote and remember it for dedup / loop prevention. */
+    _sendClipboardText(text, source) {
+        if (!this._isConnected || !text) return false;
+        try {
+            this._sendMessage({ type: 'clipboard', text });
+            this._lastPushedClipboard = text;
+            this._emit('clipboardPush', { text, chars: Array.from(text).length, source });
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
     async _handleRemoteClipboard(text) {
         if (!text) return;
+        // Remember remote text so the auto-push path never echoes it back.
+        this._lastRemoteClipboard = text;
         try {
             if (!navigator.clipboard || !navigator.clipboard.writeText) {
                 console.warn('[RDPClient] Clipboard write not available (needs HTTPS or localhost)');
@@ -5702,6 +5800,9 @@ export class RDPClient {
         this._rtcRttValues = [];
         // Fresh session: no key can still be logically held on the remote.
         this._pressedKeys.clear();
+        this._lastPushedClipboard = null;
+        this._lastRemoteClipboard = null;
+        this._clipboardSyncAt = 0;
         this._updateTransportBadge();
         this._updateStatus('connected', 'Connected');
         this._el.canvas.style.display = 'block';
