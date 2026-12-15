@@ -718,8 +718,13 @@ class RDPBridge:
         # otherwise it races the transport and the RDP socket gets reset.
         return self._enqueue_native('fack', frame_id, total_frames_decoded, queue_depth)
 
-    def send_clipboard_text(self, text: str) -> bool:
-        """Push browser clipboard text to the Windows session."""
+    async def send_clipboard_text(self, text: str, timeout: float = 1.0) -> bool:
+        """Push browser clipboard text to the Windows session.
+
+        The native call runs on the rdp_poll thread (FreeRDP is not
+        thread-safe). Wait (bounded) for it to execute so the caller can send
+        the clipboard announcement before a subsequent paste keystroke.
+        """
         if not self._session or not self._lib:
             logger.warning("Cannot send clipboard: session not active")
             return False
@@ -727,7 +732,29 @@ class RDPBridge:
             data = text.encode('utf-8')
             if not data or len(data) > 1024 * 1024:
                 return False
-            return self._enqueue_native('clipboard', data)
+        except Exception as e:
+            logger.error(f"Clipboard send error: {e}")
+            return False
+
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+
+        def _complete(ok: bool):
+            def _resolve():
+                if not done.done():
+                    done.set_result(bool(ok))
+            try:
+                loop.call_soon_threadsafe(_resolve)
+            except RuntimeError:
+                pass  # Event loop closed during shutdown
+
+        if not self._enqueue_native('clipboard', data, _complete):
+            return False
+        try:
+            return await asyncio.wait_for(done, timeout)
+        except asyncio.TimeoutError:
+            logger.warning("Clipboard native call timed out waiting for rdp_poll thread")
+            return False
         except Exception as e:
             logger.error(f"Clipboard send error: {e}")
             return False
@@ -985,9 +1012,10 @@ class RDPBridge:
             # Unhandled event type
             return None
     
-    # Input events must never be silently dropped: a lost key-release leaves the
-    # remote key held (stuck modifier -> phantom shortcuts like Win+L).
-    _CRITICAL_NATIVE_KINDS = frozenset({'keyboard', 'unicode', 'keyboard_locks'})
+    # Input (and clipboard-before-paste) events must never be silently
+    # dropped: a lost key-release leaves the remote key held, and a dropped
+    # clipboard push makes the following Ctrl+V paste stale text.
+    _CRITICAL_NATIVE_KINDS = frozenset({'keyboard', 'unicode', 'keyboard_locks', 'clipboard'})
 
     def _enqueue_native(self, kind: str, *args) -> bool:
         """Queue a native call to run on the rdp_poll thread."""
@@ -1044,8 +1072,19 @@ class RDPBridge:
                     _, flags = cmd
                     self._lib.rdp_sync_keyboard_locks(self._session, flags)
                 elif kind == 'clipboard':
-                    _, data = cmd
-                    self._lib.rdp_clipboard_set_text(self._session, data, len(data))
+                    if len(cmd) == 2:
+                        _, data = cmd
+                        self._lib.rdp_clipboard_set_text(self._session, data, len(data))
+                    else:
+                        _, data, complete = cmd
+                        ok = False
+                        try:
+                            ok = self._lib.rdp_clipboard_set_text(
+                                self._session, data, len(data)
+                            ) == 0
+                        finally:
+                            if complete is not None:
+                                complete(ok)
             except Exception as e:
                 logger.error(f"Queued native command error: {e}")
         return self._lib.rdp_poll(self._session, timeout_ms)

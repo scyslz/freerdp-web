@@ -45,7 +45,7 @@ It is a works for me project, but looking forward to any contributors.
 - 📸 **Screenshot capture** - Save the current remote desktop view as an image
 - 🤖 **JS-Driven automation** - Programmatic keyboard and mouse control with screenshot functionality for RPA and testing
 - 🎨 **Customizable theming** - Built-in presets (dark, light, midnight, high-contrast) and shadow dom for robustness
-- 📋 **Bidirectional clipboard** - Text sync between browser and remote session (📋 button pushes local text, remote copies auto-fill local clipboard)
+- 📋 **Bidirectional clipboard** - Text sync between browser and remote session (Ctrl+V auto-syncs the local clipboard first, 📋 button pushes manually, remote copies auto-fill local clipboard; local clipboard access needs HTTPS or localhost)
 - 💾 **Remember connection** - Host, port, username and password saved to localStorage
 - 📊 Latency monitoring (ping/pong)
 - 🩺 Health check endpoint (`/health`)

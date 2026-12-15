@@ -2096,12 +2096,20 @@ export class RDPClient {
         this._lockStateFromRemote = false;
 
         // Seamless clipboard state (local -> remote). Browsers cannot observe
-        // the system clipboard outside a user gesture, so we use in-page copy
-        // events + a throttled read on focus, with dedup and loop prevention.
+        // the system clipboard outside a user gesture/secure context, so we
+        // read on gestures/focus with dedup, and on Ctrl+V wait for the remote
+        // clipboard announcement before delivering the paste keystroke.
         this._lastPushedClipboard = null;   // Last text we sent to the remote
+        this._lastPushedClipboardAt = 0;    // When we last sent it
         this._lastRemoteClipboard = null;   // Last text the remote wrote locally
-        this._clipboardSyncAt = 0;          // Throttle timestamp
+        this._clipboardSyncAt = 0;          // Throttle timestamp (all attempts)
+        this._clipboardGestureAt = 0;       // Last user-gesture attempt timestamp
+        this._clipboardWarned = false;      // One-time unavailable/permission notice
         this._clipboardSyncing = false;
+        this._clipboardReqSeq = 0;
+        this._clipboardAcks = new Map();    // id -> callback(ok)
+        this._pendingPaste = null;          // In-flight Ctrl+V clipboard sync
+        this._swallowKeyUps = new Set();    // Synthetic key-ups awaiting the real one
         
         // Event callbacks
         this._eventHandlers = {};
@@ -2971,8 +2979,10 @@ export class RDPClient {
         window.addEventListener('focus', this._windowFocusHandler);
 
         // Seamless clipboard: in-page copy/cut events carry the selected text
-        // directly (no permission needed), and focus/visibility changes trigger
-        // a throttled, best-effort read of the system clipboard.
+        // directly (no permission needed), and focus/visibility/pointer/key
+        // gestures trigger a throttled, best-effort read of the system
+        // clipboard (gesture attempts are needed where permission prompts or
+        // transient activation require a user action).
         this._clipboardCopyHandler = (e) => this._handleLocalCopyEvent(e);
         this._shadow.addEventListener('copy', this._clipboardCopyHandler);
         this._shadow.addEventListener('cut', this._clipboardCopyHandler);
@@ -2980,8 +2990,16 @@ export class RDPClient {
         this._clipboardVisibilityHandler = () => {
             if (!document.hidden) this._maybeAutoPushClipboard('visible');
         };
+        this._clipboardPointerHandler = (e) => {
+            // Toolbar buttons (e.g. the manual clipboard button) have their
+            // own explicit action; don't race them.
+            const origin = e.composedPath?.()[0] || e.target;
+            if (origin?.closest?.('button')) return;
+            this._maybeAutoPushClipboard('pointer', { gesture: true });
+        };
         window.addEventListener('focus', this._clipboardFocusHandler);
         document.addEventListener('visibilitychange', this._clipboardVisibilityHandler);
+        window.addEventListener('pointerdown', this._clipboardPointerHandler, { capture: true });
         
         // Virtual keyboard events
         this._setupVirtualKeyboard();
@@ -3670,6 +3688,10 @@ export class RDPClient {
         this._shadow.removeEventListener('cut', this._clipboardCopyHandler);
         window.removeEventListener('focus', this._clipboardFocusHandler);
         document.removeEventListener('visibilitychange', this._clipboardVisibilityHandler);
+        window.removeEventListener('pointerdown', this._clipboardPointerHandler, { capture: true });
+        this._cancelPendingPaste();
+        this._clipboardAcks.clear();
+        this._swallowKeyUps.clear();
         if (navigator.keyboard?.unlock) navigator.keyboard.unlock().catch(() => {});
         this._pressedKeys.clear();
         this._shadow.innerHTML = '';
@@ -4492,6 +4514,25 @@ export class RDPClient {
         return !!(held && (held.has('KeyC') || held.has('KeyX')) && this._isConnected);
     }
 
+    /** True when the browser exposes the async clipboard read API. */
+    _clipboardReadAvailable() {
+        return typeof navigator !== 'undefined'
+            && !!navigator.clipboard
+            && typeof navigator.clipboard.readText === 'function';
+    }
+
+    /** One-time (per session) explanation when auto-read cannot work. */
+    _warnClipboardOnce(reason, extra = '') {
+        if (this._clipboardWarned || !this._isConnected) return;
+        this._clipboardWarned = true;
+        const secure = typeof window !== 'undefined' && window.isSecureContext !== false;
+        const msg = (reason === 'unavailable' || !secure)
+            ? 'Clipboard sync needs HTTPS or localhost'
+            : 'Clipboard read blocked - allow clipboard permission or click the clipboard button';
+        console.warn(`[RDPClient] ${msg}${extra ? ` (${extra})` : ''}`);
+        this._toast(msg, 'error', 2600);
+    }
+
     /**
      * In-page copy/cut handler. Uses the event's own selection (works without
      * any clipboard permission). We skip when the keystroke was forwarded to
@@ -4511,41 +4552,111 @@ export class RDPClient {
         this._sendClipboardText(text, 'copy');
     }
 
-    /**
-     * Best-effort automatic sync on focus/visibility. Unlike copy events this
-     * needs navigator.clipboard.readText (secure context + permission). Failure
-     * is silent (no error toast) and we throttle to at most once per 750ms to
-     * avoid hammering the permission prompt or the clipboard API.
-     */
-    async _maybeAutoPushClipboard(reason) {
-        if (!this._isConnected || this._clipboardSyncing) return;
-        const now = Date.now();
-        if (now - this._clipboardSyncAt < 750) return;
-        this._clipboardSyncAt = now;
-        if (!navigator.clipboard?.readText) return;
-        this._clipboardSyncing = true;
+    /** Read the system clipboard once and push it if it is new text.
+     * Resolves to true when the read succeeded (whether or not the text was
+     * already synced), false when the API/read failed. */
+    async _readAndMaybePushClipboard(reason, opts = {}) {
+        if (!this._isConnected) return false;
+        if (!this._clipboardReadAvailable()) {
+            if (!opts.silent) this._warnClipboardOnce('unavailable', reason);
+            return false;
+        }
         try {
             const text = await navigator.clipboard.readText();
-            if (typeof text !== 'string' || !text) return;
+            if (typeof text !== 'string') return true;
+            if (!text) return true;
             const limited = text.slice(0, 1024 * 1024);
             // Loop guard: don't echo back text the remote just wrote locally.
-            if (limited === this._lastRemoteClipboard) return;
-            if (limited === this._lastPushedClipboard) return;
-            this._sendClipboardText(limited, reason);
-        } catch {
-            // Silent degradation: no permission, insecure context, or empty
-            // clipboard. Manual button remains available.
-        } finally {
-            this._clipboardSyncing = false;
+            if (limited !== this._lastRemoteClipboard && limited !== this._lastPushedClipboard) {
+                this._sendClipboardText(limited, reason);
+            }
+            return true;
+        } catch (err) {
+            const name = err?.name || '';
+            // NotAllowedError is the normal result of a focus/visibility read
+            // without a granted clipboard permission. That is expected; only
+            // blocked gesture attempts get the one-time explanation (below),
+            // and manual button still shows its own message.
+            if (!opts.silent && (name === 'NotAllowedError' || name === 'SecurityError')) {
+                this._warnClipboardOnce('denied', reason);
+            } else if (!opts.silent) {
+                console.warn(`[RDPClient] Clipboard auto-read failed (${reason}):`, err?.message || err);
+            }
+            return false;
         }
     }
 
+    /**
+     * Best-effort automatic sync on focus/visibility/pointer gestures.
+     * Throttled to at most once per 750ms overall; user-gesture attempts get
+     * their own shorter window because a failed non-gesture read (NotAllowed)
+     * must not starve the read the gesture is allowed to perform.
+     */
+    _maybeAutoPushClipboard(reason, opts = {}) {
+        if (!this._isConnected) return;
+        // An intercepted Ctrl+V owns the clipboard sync while it is in flight
+        // (it waits for clipboardAck); don't race it with an untagged push.
+        if (this._pendingPaste) return;
+        const gesture = !!opts.gesture;
+        if (!this._clipboardReadAvailable()) {
+            // Passive triggers (focus/visibility/initial) stay silent; a real
+            // user gesture is the right moment for a single explanation.
+            if (gesture && !opts.queued) this._warnClipboardOnce('unavailable', reason);
+            return;
+        }
+        const now = Date.now();
+        if (gesture && !opts.queued) {
+            // Typing triggers a gesture on every key; keep its read sparse so
+            // ordinary typing does not spam the clipboard API/permission prompt.
+            const minGap = reason === 'key' ? 1500 : 400;
+            if (now - this._clipboardGestureAt < minGap) return;
+            this._clipboardGestureAt = now;
+        }
+
+        if (this._clipboardSyncing || now - this._clipboardSyncAt < 750) {
+            // A read is in flight or throttled, and this event was a gesture
+            // that may be allowed where the previous read was not: arrange a
+            // follow-up attempt after the throttle window (once, coalesced).
+            if (!gesture || opts.queued || this._clipboardQueuedRetry) return;
+            this._clipboardQueuedRetry = true;
+            const wait = Math.max(0, 750 - (now - this._clipboardSyncAt) + 10);
+            setTimeout(() => {
+                this._clipboardQueuedRetry = false;
+                if (!this._isConnected) return;
+                if (this._clipboardSyncing) {
+                    // Still reading: try again shortly (single follow-up).
+                    setTimeout(() => {
+                        if (this._isConnected) {
+                            this._maybeAutoPushClipboard('gesture', { gesture: true, queued: true });
+                        }
+                    }, 120);
+                    return;
+                }
+                this._maybeAutoPushClipboard('gesture', { gesture: true, queued: true });
+            }, wait);
+            return;
+        }
+
+        this._clipboardSyncAt = now;
+        this._clipboardSyncing = true;
+        (async () => {
+            try {
+                await this._readAndMaybePushClipboard(reason, { silent: !gesture });
+            } finally {
+                this._clipboardSyncing = false;
+            }
+        })();
+    }
+
     /** Send text to the remote and remember it for dedup / loop prevention. */
-    _sendClipboardText(text, source) {
+    _sendClipboardText(text, source, id = null) {
         if (!this._isConnected || !text) return false;
         try {
-            this._sendMessage({ type: 'clipboard', text });
+            const msg = { type: 'clipboard', text };
+            if (id != null) msg.id = id;
+            this._sendMessage(msg);
             this._lastPushedClipboard = text;
+            this._lastPushedClipboardAt = Date.now();
             this._emit('clipboardPush', { text, chars: Array.from(text).length, source });
             return true;
         } catch {
@@ -4553,10 +4664,48 @@ export class RDPClient {
         }
     }
 
+    /** Send clipboard text and wait for the backend's clipboardAck (bounded). */
+    _sendClipboardTextAndWait(text, timeoutMs = 400) {
+        if (!this._isConnected || !text) return Promise.resolve(false);
+        const id = ++this._clipboardReqSeq;
+        return new Promise((resolve) => {
+            let settled = false;
+            const finish = (ok) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                this._clipboardAcks.delete(id);
+                resolve(!!ok);
+            };
+            const timer = setTimeout(() => finish(false), timeoutMs);
+            this._clipboardAcks.set(id, finish);
+            try {
+                const msg = { type: 'clipboard', text, id };
+                this._sendMessage(msg);
+                this._lastPushedClipboard = text;
+                this._lastPushedClipboardAt = Date.now();
+                this._emit('clipboardPush', {
+                    text, chars: Array.from(text).length, source: 'paste',
+                });
+            } catch {
+                finish(false);
+            }
+        });
+    }
+
+    _handleClipboardAck(msg) {
+        const cb = this._clipboardAcks.get(msg.id);
+        if (!cb) return;
+        this._clipboardAcks.delete(msg.id);
+        cb(!!msg.ok);
+    }
+
+    /** Remember text we ourselves wrote into the local clipboard so neither
+     * auto-push nor an in-page copy of it gets echoed back to the remote. */
     async _handleRemoteClipboard(text) {
         if (!text) return;
-        // Remember remote text so the auto-push path never echoes it back.
         this._lastRemoteClipboard = text;
+        if (text === this._lastPushedClipboard) return;
         try {
             if (!navigator.clipboard || !navigator.clipboard.writeText) {
                 console.warn('[RDPClient] Clipboard write not available (needs HTTPS or localhost)');
@@ -4570,6 +4719,194 @@ export class RDPClient {
             console.warn('[RDPClient] Clipboard write failed:', err.message);
             this._toast(`Copy failed: ${err.message}`, 'error');
         }
+    }
+
+    /** Modifier codes whose key-up must wait until an intercepted Ctrl+V has
+     * delivered its V key pair (otherwise the remote sees Ctrl released first). */
+    _pasteModifierCodes() {
+        return this._PASTE_MODIFIER_CODES || (this._PASTE_MODIFIER_CODES = new Set([
+            'ControlLeft', 'ControlRight', 'MetaLeft', 'MetaRight',
+            'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight', 'AltGraph',
+        ]));
+    }
+
+    /**
+     * Ctrl+V (Win: Ctrl, mac: Cmd) pressed on the capture surface.
+     * Before delivering the keystroke, try to sync the system clipboard to the
+     * remote and wait for the backend's clipboardAck (the native clipboard
+     * call has run), so Windows pastes the current local text instead of the
+     * previous clipboard. Falls back to delivering Ctrl+V with no added delay
+     * when the API is unavailable, the text is empty/unchanged/remote-originated,
+     * or the read is blocked.
+     * Returns true when the event was taken over (caller must not send V down).
+     */
+    _interceptPasteKeyDown(e) {
+        if (e.code !== 'KeyV' || !(e.ctrlKey || e.metaKey) || e.altKey) return false;
+        if (e.isComposing) return false;
+        // No API (insecure context, unsupported browser): normal Ctrl+V now.
+        if (!this._clipboardReadAvailable()) return false;
+        // Key repeat while the first paste is still being synced: ignore.
+        if (this._pendingPaste) return true;
+        // A fresh paste supersedes any stale swallow marker for an old V up.
+        this._swallowKeyUps.delete('KeyV');
+
+        const paste = {
+            key: e.key,
+            keyCode: e.keyCode,
+            ctrlKey: e.ctrlKey,
+            shiftKey: e.shiftKey,
+            altKey: e.altKey,
+            metaKey: e.metaKey,
+            cancelled: false,
+            sentDown: false,
+            sentUp: false,
+            realKeyUpSeen: false,
+            deferredUps: new Map(),
+            timers: [],
+        };
+        this._pendingPaste = paste;
+
+        // Send the V up, any held-back modifier releases, and clear state.
+        // Safe to call multiple times; skipped once already done.
+        paste.finish = () => {
+            if (paste.sentUp) return;
+            paste.sentUp = true;
+            for (const t of paste.timers) clearTimeout(t);
+            paste.timers = [];
+            if (this._pendingPaste === paste) this._pendingPaste = null;
+            this._pressedKeys.delete('KeyV');
+            // If the real key-up arrived while the sync was pending it was
+            // dropped; there is no later release to swallow.
+            if (paste.realKeyUpSeen) this._swallowKeyUps.delete('KeyV');
+            if (!paste.sentDown || !this._isConnected) {
+                this._swallowKeyUps.delete('KeyV');
+                paste.deferredUps.clear();
+                return;
+            }
+            try {
+                this._sendMessage({
+                    type: 'key', action: 'up',
+                    key: paste.key, code: 'KeyV', keyCode: paste.keyCode,
+                    ctrlKey: paste.ctrlKey, shiftKey: paste.shiftKey,
+                    altKey: paste.altKey, metaKey: paste.metaKey
+                });
+            } catch {}
+            // Release modifiers whose key-up was held back, after V up.
+            for (const [code, up] of paste.deferredUps) {
+                this._pressedKeys.delete(code);
+                try {
+                    this._sendMessage({
+                        type: 'key', action: 'up',
+                        key: up.key, code, keyCode: up.keyCode,
+                        ctrlKey: up.ctrlKey, shiftKey: up.shiftKey,
+                        altKey: up.altKey, metaKey: up.metaKey
+                    });
+                } catch {}
+            }
+            paste.deferredUps.clear();
+        };
+
+        const sendDown = () => {
+            if (paste.cancelled || !this._isConnected) {
+                paste.cancelled = true;
+                paste.finish();
+                return;
+            }
+            paste.sentDown = true;
+            try {
+                this._sendMessage({
+                    type: 'key', action: 'down',
+                    key: paste.key, code: 'KeyV', keyCode: paste.keyCode,
+                    ctrlKey: paste.ctrlKey, shiftKey: paste.shiftKey,
+                    altKey: paste.altKey, metaKey: paste.metaKey
+                });
+            } catch {}
+            // Let the remote see V down before V up. If the real key-up has
+            // not arrived yet, the synthetic up above becomes the only release.
+            if (!paste.realKeyUpSeen) this._swallowKeyUps.add('KeyV');
+            paste.timers.push(setTimeout(paste.finish, 30));
+        };
+
+        (async () => {
+            let delayMs = 0;
+            try {
+                const text = await navigator.clipboard.readText();
+                if (
+                    !paste.cancelled && this._isConnected
+                    && typeof text === 'string' && text
+                ) {
+                    const limited = text.slice(0, 1024 * 1024);
+                    const syncedRemote = limited === this._lastRemoteClipboard;
+                    const syncedPushed = limited === this._lastPushedClipboard;
+                    if (!syncedRemote && !syncedPushed) {
+                        const acked = await this._sendClipboardTextAndWait(limited, 400);
+                        // Ack = rdp_clipboard_set_text ran on the RDP poll thread
+                        // and the new FormatList was announced. A short beat lets
+                        // the cliprdr data exchange finish before Ctrl+V lands
+                        // on Windows. On timeout we already waited the full ack
+                        // budget, so paste immediately.
+                        delayMs = acked ? 150 : 0;
+                    } else if (syncedPushed && !syncedRemote
+                        && Date.now() - this._lastPushedClipboardAt < 250) {
+                        // An auto-sync (e.g. a key gesture) just pushed this same
+                        // text; give the remote the same settle beat as above.
+                        delayMs = 150;
+                    }
+                }
+            } catch (err) {
+                // Read blocked (permission pending/denied, or no activation on
+                // this event): fall back to immediate paste of the old remote
+                // clipboard, with no added delay.
+                const name = err?.name || '';
+                console.debug?.('[RDPClient] Ctrl+V clipboard sync skipped:', name || err);
+                if (name === 'NotAllowedError' || name === 'SecurityError') {
+                    this._warnClipboardOnce('denied', 'paste');
+                }
+                if (paste.cancelled || !this._isConnected) {
+                    paste.cancelled = true;
+                    paste.finish();
+                    return;
+                }
+                sendDown();
+                return;
+            }
+            if (paste.cancelled || !this._isConnected) {
+                paste.cancelled = true;
+                paste.finish();
+                return;
+            }
+            if (delayMs > 0) {
+                paste.timers.push(setTimeout(sendDown, delayMs));
+            } else {
+                // Already synced / nothing to push: deliver with no queued delay.
+                sendDown();
+            }
+        })();
+        return true;
+    }
+
+    /** Cancel an in-flight Ctrl+V (session ended / focus lost / page hidden).
+     * Before V down: drop the paste entirely (no keys are sent for V).
+     * After V down: finish the pair (V up + deferred modifier releases) so no
+     * key is left logically held on the remote. */
+    _cancelPendingPaste() {
+        const paste = this._pendingPaste;
+        if (!paste) return;
+        paste.cancelled = true;
+        if (paste.sentDown) {
+            paste.finish();
+            return;
+        }
+        for (const t of paste.timers) clearTimeout(t);
+        paste.timers = [];
+        paste.sentUp = true;
+        paste.deferredUps.clear();
+        paste.cancelled = true;
+        this._pressedKeys.delete('KeyV');
+        // Drop any late real V key-up for this cancelled press (it has no
+        // matching down) instead of letting it reach the remote.
+        this._swallowKeyUps.add('KeyV');
+        if (this._pendingPaste === paste) this._pendingPaste = null;
     }
 
     _toggleFullscreen() {
@@ -5741,6 +6078,9 @@ export class RDPClient {
                 case 'clipboard':
                     this._handleRemoteClipboard(msg.text);
                     break;
+                case 'clipboardAck':
+                    this._handleClipboardAck(msg);
+                    break;
                 case 'keyboardIndicators':
                     this._handleRemoteKeyboardIndicators(msg);
                     break;
@@ -5801,8 +6141,19 @@ export class RDPClient {
         // Fresh session: no key can still be logically held on the remote.
         this._pressedKeys.clear();
         this._lastPushedClipboard = null;
+        this._lastPushedClipboardAt = 0;
         this._lastRemoteClipboard = null;
         this._clipboardSyncAt = 0;
+        this._clipboardGestureAt = 0;
+        this._clipboardQueuedRetry = false;
+        this._clipboardWarned = false;
+        this._clipboardSyncing = false;
+        this._pendingPaste = null;
+        this._swallowKeyUps.clear();
+        for (const cb of this._clipboardAcks.values()) {
+            try { cb(false); } catch {}
+        }
+        this._clipboardAcks.clear();
         this._updateTransportBadge();
         this._updateStatus('connected', 'Connected');
         this._el.canvas.style.display = 'block';
@@ -5929,8 +6280,14 @@ export class RDPClient {
 
         // Drop any locally tracked key-down state: the session is gone, so the
         // remote will not receive further key-ups from this client.
+        this._cancelPendingPaste();
         this._pressedKeys.clear();
         this._resetKeyboardModifiers();
+        this._swallowKeyUps.clear();
+        for (const cb of this._clipboardAcks.values()) {
+            try { cb(false); } catch {}
+        }
+        this._clipboardAcks.clear();
         
         this._cleanupAudio();
         this._cleanupGfxWorker();
@@ -6681,12 +7038,21 @@ export class RDPClient {
         // one is down remotely, release it first. A single missed key-up must
         // not turn every later character into a shortcut (e.g. Win+L lock).
         this._reconcileTrackedModifiers(e);
+        // Ctrl+V: sync local clipboard to the remote first (ordered via
+        // clipboardAck), then deliver V down/up. Falls through to the normal
+        // path when the clipboard API cannot be used.
+        if (this._interceptPasteKeyDown(e)) return;
+
         this._sendMessage({
             type: 'key', action: 'down',
             key: e.key, code: e.code, keyCode: e.keyCode,
             ctrlKey: e.ctrlKey, shiftKey: e.shiftKey,
             altKey: e.altKey, metaKey: e.metaKey
         });
+        // Any physical key on the capture surface is a user gesture: if the
+        // focus/visibility read was rejected (no permission yet), try once
+        // here so the remote clipboard is fresh before the next paste.
+        if (!e.repeat) this._maybeAutoPushClipboard('key', { gesture: true });
     }
 
     /**
@@ -6737,6 +7103,33 @@ export class RDPClient {
         if (!this._isInputFocused() && !this._pressedKeys.has(e.code)) return;
 
         e.preventDefault();
+
+        // A pending Ctrl+V sync owns the V press/release pair: if the user
+        // releases V before the clipboard ack arrives, defer the up (it will be
+        // sent right after the synthetic V pair). Modifier releases are also
+        // deferred so the remote cannot see Ctrl up before V down.
+        const paste = this._pendingPaste;
+        if (paste && !paste.cancelled) {
+            if (e.code === 'KeyV') {
+                paste.realKeyUpSeen = true;
+                return;
+            }
+            if (this._pasteModifierCodes().has(e.code)) {
+                if (!paste.deferredUps.has(e.code)) {
+                    paste.deferredUps.set(e.code, {
+                        key: e.key, keyCode: e.keyCode,
+                        ctrlKey: e.ctrlKey, shiftKey: e.shiftKey,
+                        altKey: e.altKey, metaKey: e.metaKey,
+                    });
+                }
+                return;
+            }
+        }
+        if (e.code === 'KeyV' && this._swallowKeyUps.delete('KeyV')) {
+            this._trackKeyUp('KeyV');
+            return;
+        }
+
         this._trackKeyUp(e.code);
         this._sendMessage({
             type: 'key', action: 'up',
@@ -6782,6 +7175,9 @@ export class RDPClient {
      * never be produced by the release order.
      */
     _releaseAllKeys() {
+        // Drop an in-flight Ctrl+V sync before releasing keys: if V was already
+        // sent its key-up is emitted here, otherwise the paste is cancelled.
+        this._cancelPendingPaste();
         // Also drop any key the on-screen keyboard is holding.
         if (this._keyboardActiveKey) this._releaseVirtualKeyboardState();
         if (!this._pressedKeys.size) return;

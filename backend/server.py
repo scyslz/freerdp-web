@@ -460,16 +460,37 @@ async def handle_client(websocket: ServerConnection):
                         )
 
                 elif msg_type == 'clipboard':
+                    text = data.get('text', '')
+                    req_id = data.get('id')
+                    has_req_id = (
+                        (isinstance(req_id, int) and not isinstance(req_id, bool))
+                        or isinstance(req_id, str)
+                    )
+                    ok = False
                     if rdp_bridge:
-                        text = data.get('text', '')
-                        if not isinstance(text, str) or not text or len(text) > 1024 * 1024:
-                            continue
-                        ok = rdp_bridge.send_clipboard_text(text)
-                        if not ok:
-                            await websocket.send(json.dumps({
-                                'type': 'error',
-                                'message': 'Failed to send clipboard text'
-                            }))
+                        if isinstance(text, str) and text and len(text) <= 1024 * 1024:
+                            try:
+                                # Waits (bounded) for the native clipboard
+                                # update on the rdp_poll thread.
+                                ok = await rdp_bridge.send_clipboard_text(text)
+                            except Exception as e:
+                                logger.error(f"Clipboard send error: {e}")
+                    if has_req_id:
+                        # Optional ack lets the frontend order Ctrl+V after
+                        # the native clipboard update has been issued. Always
+                        # answer so the sender never waits out its timeout.
+                        await websocket.send(json.dumps({
+                            'type': 'clipboardAck',
+                            'id': req_id,
+                            'ok': bool(ok),
+                        }))
+                    elif not ok:
+                        # Keep the legacy no-id behaviour: report failure
+                        # (including an inactive session) once.
+                        await websocket.send(json.dumps({
+                            'type': 'error',
+                            'message': 'Failed to send clipboard text'
+                        }))
                 
                 elif msg_type == 'ack_frame':
                     # Acknowledge H.264 frame - FreeRDP handles this automatically
