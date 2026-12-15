@@ -117,6 +117,9 @@ typedef enum {
 
     /* Clipboard events */
     RDP_GFX_EVENT_CLIPBOARD_TEXT,   /* Remote clipboard text (UTF-8) (19) */
+
+    /* Keyboard indicator (lock key) events */
+    RDP_GFX_EVENT_KEYBOARD_INDICATORS, /* Remote Caps/Num/Scroll lock state (20) */
 } RdpGfxEventType;
 
 /* GFX event for Python consumption */
@@ -162,6 +165,9 @@ typedef struct {
     uint8_t pointer_system_type;    /* 0=null/hidden, 1=default (for POINTER_SYSTEM) */
     uint8_t* pointer_data;          /* BGRA32 cursor image (caller frees) */
     uint32_t pointer_data_size;     /* Size of pointer_data in bytes */
+
+    /* Keyboard indicators (for KEYBOARD_INDICATORS event) */
+    uint16_t keyboard_led_flags;    /* KBD_SYNC_* toggle flags from SetKeyboardIndicators */
 } RdpGfxEvent;
 
 /* Opaque session handle */
@@ -560,6 +566,20 @@ void rdp_free_gfx_event_data(void* data);
  * @return            0 on success, -1 if clipboard channel not ready
  */
 int rdp_clipboard_set_text(RdpSession* session, const char* utf8_text, uint32_t len);
+
+/**
+ * Synchronize keyboard lock state (CapsLock/NumLock/ScrollLock) to the remote
+ * session via a FreeRDP Synchronize input event (KBD_SYNC_* flags).
+ *
+ * Safe to call from the main poll thread; the input call is serialized through
+ * the same command queue as other input. It does not press or release any key,
+ * so it cannot create stuck modifiers or ghost input.
+ *
+ * @param session   Session handle
+ * @param sync_flags  Bitmask of KBD_SYNC_* flags (SCROLL=1, NUM=2, CAPS=4)
+ * @return          0 on success, -1 if session/input unavailable
+ */
+int rdp_sync_keyboard_locks(RdpSession* session, uint32_t sync_flags);
 
 #ifdef __cplusplus
 }

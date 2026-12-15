@@ -296,7 +296,7 @@ async def handle_client(websocket: ServerConnection):
                 
                 data = json.loads(message)
                 msg_type = data.get('type')
-                if msg_type not in ('ping', 'rtc-keepalive', 'mouse', 'key'):
+                if msg_type not in ('ping', 'rtc-keepalive', 'mouse', 'key', 'keyboardLocks'):
                     logger.info(f"Client {client_id} recv msg: {msg_type}")
 
                 if msg_type == 'connect':
@@ -401,6 +401,17 @@ async def handle_client(websocket: ServerConnection):
                     # degradation) and asks the session to resend a full frame.
                     if rdp_bridge:
                         rdp_bridge.request_refresh()
+
+                elif msg_type == 'keyboardLocks':
+                    # Browser-side Caps/Num/Scroll lock state -> remote. Uses
+                    # an RDP Synchronize event (no key press/release, so no
+                    # stuck keys or ghost input).
+                    if rdp_bridge:
+                        rdp_bridge.sync_keyboard_locks(
+                            bool(data.get('capsLock', False)),
+                            bool(data.get('numLock', False)),
+                            bool(data.get('scrollLock', False)),
+                        )
 
                 elif msg_type == 'clipboard':
                     if rdp_bridge:

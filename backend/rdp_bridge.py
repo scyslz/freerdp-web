@@ -150,6 +150,7 @@ RDP_GFX_EVENT_POINTER_POSITION = 16
 RDP_GFX_EVENT_POINTER_SYSTEM = 17
 RDP_GFX_EVENT_POINTER_SET = 18
 RDP_GFX_EVENT_CLIPBOARD_TEXT = 19
+RDP_GFX_EVENT_KEYBOARD_INDICATORS = 20
 
 
 class RdpGfxEvent(Structure):
@@ -194,6 +195,7 @@ class RdpGfxEvent(Structure):
         ('pointer_system_type', c_uint8), # System pointer type (0=NULL, 1=DEFAULT)
         ('pointer_data', c_void_p),       # BGRA cursor bitmap data
         ('pointer_data_size', c_uint32),  # Size of cursor data
+        ('keyboard_led_flags', c_uint16), # KBD_SYNC_* toggle flags (Caps/Num/Scroll)
     ]
 
 
@@ -419,6 +421,10 @@ class NativeLibrary:
         # rdp_clipboard_set_text
         lib.rdp_clipboard_set_text.argtypes = [c_void_p, c_char_p, c_uint32]
         lib.rdp_clipboard_set_text.restype = c_int
+
+        # rdp_sync_keyboard_locks (Caps/Num/Scroll lock state sync)
+        lib.rdp_sync_keyboard_locks.argtypes = [c_void_p, c_uint32]
+        lib.rdp_sync_keyboard_locks.restype = c_int
         
         # Session registry functions
         # rdp_set_max_sessions
@@ -716,7 +722,25 @@ class RDPBridge:
         except Exception as e:
             logger.error(f"Clipboard send error: {e}")
             return False
-    
+
+    def sync_keyboard_locks(self, caps_lock: bool, num_lock: bool,
+                            scroll_lock: bool) -> bool:
+        """Push browser-side lock key state to the remote session.
+
+        Uses an RDP Synchronize input event (toggle flags only), so no key
+        press/release is synthesized and no stuck modifier can result.
+        """
+        if not self._session or not self._lib:
+            return False
+        flags = 0
+        if scroll_lock:
+            flags |= 0x0001  # KBD_SYNC_SCROLL_LOCK
+        if num_lock:
+            flags |= 0x0002  # KBD_SYNC_NUM_LOCK
+        if caps_lock:
+            flags |= 0x0004  # KBD_SYNC_CAPS_LOCK
+        return self._enqueue_native('keyboard_locks', flags)
+
     def _build_gfx_event_message(self, event: RdpGfxEvent) -> Optional[bytes]:
         """Build binary wire format message for a GFX event.
 
@@ -898,13 +922,22 @@ class RDPBridge:
                 self._lib.rdp_free_gfx_event_data(event.bitmap_data)
                 return json.dumps({'type': 'clipboard', 'text': text}).encode('utf-8')
             return None
+        elif event.type == RDP_GFX_EVENT_KEYBOARD_INDICATORS:
+            # Remote lock key state -> JSON to browser (LED flags = TS_SYNC_* bits)
+            flags = int(event.keyboard_led_flags) & 0x000F
+            return json.dumps({
+                'type': 'keyboardIndicators',
+                'capsLock': bool(flags & 0x0004),
+                'numLock': bool(flags & 0x0002),
+                'scrollLock': bool(flags & 0x0001),
+            }).encode('utf-8')
         else:
             # Unhandled event type
             return None
     
     # Input events must never be silently dropped: a lost key-release leaves the
     # remote key held (stuck modifier -> phantom shortcuts like Win+L).
-    _CRITICAL_NATIVE_KINDS = frozenset({'keyboard', 'unicode'})
+    _CRITICAL_NATIVE_KINDS = frozenset({'keyboard', 'unicode', 'keyboard_locks'})
 
     def _enqueue_native(self, kind: str, *args) -> bool:
         """Queue a native call to run on the rdp_poll thread."""
@@ -957,6 +990,9 @@ class RDPBridge:
                 elif kind == 'keyboard':
                     _, flags, scancode = cmd
                     self._lib.rdp_send_keyboard(self._session, flags, scancode)
+                elif kind == 'keyboard_locks':
+                    _, flags = cmd
+                    self._lib.rdp_sync_keyboard_locks(self._session, flags)
                 elif kind == 'clipboard':
                     _, data = cmd
                     self._lib.rdp_clipboard_set_text(self._session, data, len(data))

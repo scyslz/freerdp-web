@@ -46,6 +46,8 @@
 #include <winpr/thread.h>
 #include <winpr/clipboard.h>
 #include <winpr/collections.h>
+#include <freerdp/input.h>
+#include <freerdp/update.h>
 #include <freerdp/codec/region.h>
 
 /* FFmpeg for AVC444 transcoding (4:4:4 → 4:2:0) */
@@ -229,6 +231,15 @@ static bool transcode_avc444(BridgeContext* ctx,
 
 /* Deferred GDI pipeline initialization - call from main thread */
 static void maybe_init_gfx_pipeline(BridgeContext* bctx);
+
+/* Keyboard toggle flags (KBD_SYNC_* from freerdp/input.h). Kept as local
+ * constants so the wire format between C and Python is explicit. */
+#define BRIDGE_KBD_SYNC_SCROLL_LOCK 0x0001U
+#define BRIDGE_KBD_SYNC_NUM_LOCK    0x0002U
+#define BRIDGE_KBD_SYNC_CAPS_LOCK   0x0004U
+
+/* Keyboard state */
+static BOOL bridge_on_set_keyboard_indicators(rdpContext* context, UINT16 led_flags);
 
 /* Clipboard (cliprdr) callbacks */
 static UINT clip_on_monitor_ready(CliprdrClientContext* context, const CLIPRDR_MONITOR_READY* monitorReady);
@@ -1896,6 +1907,11 @@ static BOOL bridge_post_connect(freerdp* instance)
     
     /* Set up desktop resize callback (needed for GFX ResetGraphics) */
     context->update->DesktopResize = bridge_desktop_resize;
+
+    /* Receive server-side Caps/Num/Scroll lock state changes. context->update is
+     * allocated by FreeRDP before PostConnect, so this is safe here. */
+    context->update->SetKeyboardIndicators = bridge_on_set_keyboard_indicators;
+    fprintf(stderr, "[rdp_bridge] SetKeyboardIndicators callback registered\n");
     
     /* Initialize frame dimensions from settings.
      * These will be updated by ResetGraphics PDU when GFX connects. */
@@ -2145,6 +2161,55 @@ static BOOL bridge_desktop_resize(rdpContext* context)
      * surfaces after resize. No dirty rect tracking needed. */
     
     return TRUE;
+}
+
+/* ============================================================================
+ * Keyboard indicator (lock key) synchronization
+ *
+ * Remote -> browser: FreeRDP calls SetKeyboardIndicators(rdpContext*, led_flags)
+ *   when the server sends a TS_SET_KEYBOARD_INDICATORS PDU. led_flags uses the
+ *   same bit values as KBD_SYNC_* / TS_SYNC_*:
+ *     bit 0 (0x0001) Scroll Lock, bit 1 (0x0002) Num Lock,
+ *     bit 2 (0x0004) Caps Lock, bit 3 (0x0008) Kana Lock (MS-RDPBCGR 2.2.8.2.1.1).
+ *   We forward the raw flags as a KEYBOARD_INDICATORS GFX event to Python.
+ * Browser -> remote: rdp_sync_keyboard_locks() sends a Synchronize input event
+ *   via freerdp_input_send_synchronize_event(); this only toggles state and
+ *   never presses/releases a key, so no ghost/stuck key input is produced.
+ * ============================================================================ */
+
+static BOOL bridge_on_set_keyboard_indicators(rdpContext* context, UINT16 led_flags)
+{
+    BridgeContext* ctx = (BridgeContext*)context;
+    if (!ctx) return FALSE;
+    if (ctx->state != RDP_STATE_CONNECTED || ctx->gfx_disconnecting) return TRUE;
+
+    RdpGfxEvent event;
+    memset(&event, 0, sizeof(event));
+    event.type = RDP_GFX_EVENT_KEYBOARD_INDICATORS;
+    event.keyboard_led_flags = led_flags;
+    gfx_queue_event(ctx, &event);
+    fprintf(stderr, "[rdp_bridge] Keyboard indicators from server: caps=%d num=%d scroll=%d (0x%04X)\n",
+            (led_flags & BRIDGE_KBD_SYNC_CAPS_LOCK) ? 1 : 0,
+            (led_flags & BRIDGE_KBD_SYNC_NUM_LOCK) ? 1 : 0,
+            (led_flags & BRIDGE_KBD_SYNC_SCROLL_LOCK) ? 1 : 0,
+            (unsigned)led_flags);
+    return TRUE;
+}
+
+__attribute__((visibility("default")))
+int rdp_sync_keyboard_locks(RdpSession* session, uint32_t sync_flags)
+{
+    if (!session) return -1;
+    rdpContext* context = (rdpContext*)session;
+    BridgeContext* ctx = (BridgeContext*)context;
+    if (ctx->state != RDP_STATE_CONNECTED || !context->input || !context->rdp) return -1;
+    /* Mask to the four defined TS_SYNC_* bits; ignore everything else. */
+    sync_flags &= (BRIDGE_KBD_SYNC_SCROLL_LOCK | BRIDGE_KBD_SYNC_NUM_LOCK |
+                   BRIDGE_KBD_SYNC_CAPS_LOCK | 0x0008U /* KANA */);
+    BOOL ok = freerdp_input_send_synchronize_event(context->input, sync_flags);
+    fprintf(stderr, "[rdp_bridge] Keyboard indicators to server: 0x%04X (%s)\n",
+            (unsigned)sync_flags, ok ? "ok" : "failed");
+    return ok ? 0 : -1;
 }
 
 /* ============================================================================
@@ -3854,6 +3919,7 @@ static const char* gfx_event_type_name(int type) {
         case RDP_GFX_EVENT_EVICT_CACHE: return "EVICT_CACHE";
         case RDP_GFX_EVENT_RESET_GRAPHICS: return "RESET_GRAPHICS";
         case RDP_GFX_EVENT_CLIPBOARD_TEXT: return "CLIPBOARD_TEXT";
+        case RDP_GFX_EVENT_KEYBOARD_INDICATORS: return "KEYBOARD_INDICATORS";
         default: return "UNKNOWN";
     }
 }

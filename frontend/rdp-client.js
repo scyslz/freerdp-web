@@ -1383,6 +1383,30 @@ input:focus-visible,
     background: color-mix(in srgb, var(--rdp-accent) 24%, var(--rdp-btn-bg));
 }
 
+/* Lock keys (Caps/Num/Scroll) carry a small "on" LED. Only the visual
+ * indicator is themed; the key itself keeps its normal/modifier appearance. */
+.rdp-key-lock { position: relative; }
+.rdp-key-lock::after {
+    content: '';
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: transparent;
+    border: 1px solid var(--rdp-text-muted);
+    opacity: 0.55;
+    transition: background var(--rdp-duration-fast) var(--rdp-ease),
+                opacity var(--rdp-duration-fast) var(--rdp-ease);
+}
+.rdp-key-lock.on::after {
+    background: var(--rdp-accent);
+    border-color: var(--rdp-accent);
+    opacity: 1;
+    box-shadow: 0 0 4px color-mix(in srgb, var(--rdp-accent) 60%, transparent);
+}
+
 .rdp-keyboard-resize {
     position: absolute;
     bottom: 2px;
@@ -1574,7 +1598,7 @@ const TEMPLATE = `
                     </div>
                     <!-- Row 4: ASDF middle -->
                     <div class="rdp-keyboard-row">
-                        <button class="rdp-key rdp-key-wider" data-code="CapsLock">Caps</button>
+                        <button class="rdp-key rdp-key-wider rdp-key-lock" data-code="CapsLock" data-lock="capsLock">Caps</button>
                         <button class="rdp-key" data-code="KeyA" data-key="a" data-shift="A" data-altgr="á" data-shift-altgr="Á">A</button>
                         <button class="rdp-key" data-code="KeyS" data-key="s" data-shift="S" data-altgr="ß" data-shift-altgr="§">S</button>
                         <button class="rdp-key" data-code="KeyD" data-key="d" data-shift="D" data-altgr="ð" data-shift-altgr="Ð">D</button>
@@ -1616,8 +1640,10 @@ const TEMPLATE = `
                         <button class="rdp-key" data-code="ArrowDown">↓</button>
                         <button class="rdp-key" data-code="ArrowRight">→</button>
                     </div>
-                        <!-- Row 7: Special combos -->
+                        <!-- Row 7: Lock keys + special combos -->
                         <div class="rdp-keyboard-row">
+                            <button class="rdp-key rdp-key-lock" data-code="NumLock" data-lock="numLock">Num</button>
+                            <button class="rdp-key rdp-key-lock" data-code="ScrollLock" data-lock="scrollLock">Scrl</button>
                             <button class="rdp-key rdp-key-widest rdp-key-special" data-combo="alt+tab">Alt+Tab</button>
                             <button class="rdp-key rdp-key-widest rdp-key-special" data-combo="ctrl+alt+delete">Ctrl+Alt+Del</button>
                         </div>
@@ -2058,6 +2084,13 @@ export class RDPClient {
         this._keyboardBaseHeight = 0;   // Natural height of keyboard content (rows only)
         this._keyboardTitlebarHeight = 0; // Height of titlebar (not scaled)
         this._keyboardActiveKey = null;  // Currently pressed key element
+
+        // Lock key state. null = unknown (not synced yet). The remote is the
+        // authority when it reports state via keyboardIndicators; otherwise we
+        // push the browser's modifier state on connect / focus / key changes.
+        this._lockState = { capsLock: null, numLock: null, scrollLock: null };
+        this._browserLockState = null;  // Last state observed from a key event
+        this._lockStateFromRemote = false;
         
         // Event callbacks
         this._eventHandlers = {};
@@ -2879,6 +2912,9 @@ export class RDPClient {
         // We only block when focus is NOT on our input surface: if it is, the
         // normal _handleKeyDown path both forwards the key and preventDefaults.
         this._windowKeyDownCapture = (e) => {
+            // Observe lock state from any key event, even outside our capture
+            // surface, so we can sync it to the remote after connecting.
+            this._observeLockStateFromEvent(e);
             if (!this._isConnected) return;
             if (e.code !== 'MetaLeft' && e.code !== 'MetaRight' && e.key !== 'OS' && e.key !== 'Meta') return;
             if (this._isInputFocused()) return; // shadow handler will intercept
@@ -2913,7 +2949,12 @@ export class RDPClient {
         // When the window regains focus, restore keyboard focus to our capture
         // surface so Meta/system keys keep being intercepted.
         this._windowFocusHandler = () => {
-            if (this._isConnected) this._focusInput();
+            if (this._isConnected) {
+                this._focusInput();
+                // Re-align absolute lock state on focus: the user may have
+                // toggled Caps/Num/Scroll in another window while we were away.
+                this._pushLocalLockState('focus');
+            }
         };
         window.addEventListener('focus', this._windowFocusHandler);
         
@@ -4211,6 +4252,129 @@ export class RDPClient {
         this._toastTimer = setTimeout(() => el.classList.remove('show'), duration);
     }
 
+    // --------------------------------------------------
+    // PRIVATE: KEYBOARD LOCK (Caps/Num/Scroll) SYNC
+    // --------------------------------------------------
+
+    /**
+     * Read lock state from a KeyboardEvent. getModifierState is available in
+     * all modern browsers; returns null where it is not.
+     */
+    _lockStateFromEvent(e) {
+        if (!e || typeof e.getModifierState !== 'function') return null;
+        try {
+            return {
+                capsLock: e.getModifierState('CapsLock'),
+                numLock: e.getModifierState('NumLock'),
+                scrollLock: e.getModifierState('ScrollLock'),
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * Observe browser lock state from ANY key event (even outside our capture
+     * surface). This is the only way a web page can learn lock state - there
+     * is no getter without an event. We do not push on every key: absolute
+     * state is aligned on connect and on focus, never on arbitrary keystrokes.
+     */
+    _observeLockStateFromEvent(e) {
+        const state = this._lockStateFromEvent(e);
+        if (!state) return;
+        this._browserLockState = state;
+    }
+
+    /** Reflect a lock state object on the virtual keyboard LED indicators. */
+    _renderLockKeyIndicators(state) {
+        const overlay = this._el?.keyboardOverlay;
+        if (!overlay) return;
+        overlay.querySelectorAll('.rdp-key-lock[data-lock]').forEach((key) => {
+            const flag = key.getAttribute('data-lock');
+            const on = !!(state && state[flag]);
+            key.classList.toggle('on', on);
+            key.setAttribute('aria-pressed', String(on));
+        });
+    }
+
+    /** Reflect the confirmed (remote-authoritative) state in the UI. */
+    _updateLockKeyIndicators() {
+        this._renderLockKeyIndicators(this._lockState);
+    }
+
+    /** Send a lock state object to the remote via a Synchronize input event. */
+    _sendLockState(state, source) {
+        if (!this._isConnected || !this._transport?.isOpen()) return;
+        if (!state || state.capsLock == null || state.numLock == null || state.scrollLock == null) return;
+        try {
+            this._sendMessage({
+                type: 'keyboardLocks',
+                capsLock: !!state.capsLock,
+                numLock: !!state.numLock,
+                scrollLock: !!state.scrollLock,
+            });
+            console.info('[RDPClient] Pushed lock keys (' + source + '):',
+                `Caps=${state.capsLock} Num=${state.numLock} Scroll=${state.scrollLock}`);
+            try { this._emit('keyboardIndicators', { ...state, source }); } catch {}
+        } catch (e) {
+            console.warn('[RDPClient] Failed to push lock key state:', e);
+        }
+    }
+
+    /** Align remote lock state with the last browser-observed state (no-op if unknown). */
+    _pushLocalLockState(source = 'local') {
+        this._sendLockState(this._browserLockState, source);
+    }
+
+    /**
+     * Best-effort align on connect. If we have not seen any key event yet we
+     * cannot know the browser state, so we skip and let the server's
+     * SetKeyboardIndicators callback inform the UI instead.
+     */
+    _pushInitialLockState() {
+        if (!this._isConnected) return;
+        this._pushLocalLockState('initial');
+    }
+
+    /**
+     * Remote -> browser: the server sent TS_SET_KEYBOARD_INDICATORS. The remote
+     * is authoritative for what Windows shows; update the UI LED but do NOT
+     * push back (that would create a sync loop). Local state is only pushed on
+     * connect, focus, or an explicit toggle.
+     */
+    _handleRemoteKeyboardIndicators(msg) {
+        if (!msg) return;
+        const prev = this._lockState;
+        const next = {
+            capsLock: typeof msg.capsLock === 'boolean' ? msg.capsLock : prev.capsLock,
+            numLock: typeof msg.numLock === 'boolean' ? msg.numLock : prev.numLock,
+            scrollLock: typeof msg.scrollLock === 'boolean' ? msg.scrollLock : prev.scrollLock,
+        };
+        const changed = next.capsLock !== prev.capsLock
+            || next.numLock !== prev.numLock
+            || next.scrollLock !== prev.scrollLock;
+        this._lockState = next;
+        this._updateLockKeyIndicators();
+        if (changed) {
+            console.info('[RDPClient] Remote lock keys:',
+                `Caps=${next.capsLock} Num=${next.numLock} Scroll=${next.scrollLock}`);
+            try { this._emit('keyboardIndicators', { ...next, source: 'remote' }); } catch {}
+        }
+    }
+
+    /**
+     * A physical lock key was pressed. The key-down is forwarded to the remote
+     * (toggling it there); refresh our browser observation and update the LED
+     * optimistically. The server's indicators callback is authoritative.
+     */
+    _syncLockToggleFromEvent(e) {
+        const state = this._lockStateFromEvent(e);
+        if (!state) return;
+        this._browserLockState = state;
+        this._lockState = { ...state };
+        this._updateLockKeyIndicators();
+    }
+
     /**
      * Push local clipboard text to the remote session
      * Requires a secure context (HTTPS or localhost) for clipboard read
@@ -5432,6 +5596,9 @@ export class RDPClient {
                 case 'clipboard':
                     this._handleRemoteClipboard(msg.text);
                     break;
+                case 'keyboardIndicators':
+                    this._handleRemoteKeyboardIndicators(msg);
+                    break;
                 case 'rtc-answer':
                 case 'rtc-ice':
                 case 'rtc-active':
@@ -5499,6 +5666,13 @@ export class RDPClient {
         this._el.btnScreenshot.disabled = false;
         this._el.btnClipboard.disabled = false;
         this._focusInput();
+        // Seed lock key state from the browser (if the API is available) and
+        // push it to the remote shortly after connect. The server's
+        // SetKeyboardIndicators callback will correct it if the remote differs.
+        this._lockState = { capsLock: null, numLock: null, scrollLock: null };
+        this._lockStateFromRemote = false;
+        this._updateLockKeyIndicators();
+        setTimeout(() => this._pushInitialLockState(), 150);
         // Live session: let the floating chrome fade away when idle.
         this._syncChromeAutohide();
 
@@ -6330,6 +6504,14 @@ export class RDPClient {
 
         e.preventDefault();
         this._trackKeyDown(e);
+        // Observe browser lock state (getModifierState reflects post-event
+        // state on toggles). The forwarded key event toggles the remote's own
+        // lock; we only refresh the UI LED here and let the server's
+        // SetKeyboardIndicators callback confirm the authoritative state.
+        this._observeLockStateFromEvent(e);
+        if (e.code === 'CapsLock' || e.code === 'NumLock' || e.code === 'ScrollLock') {
+            this._syncLockToggleFromEvent(e);
+        }
         // Self-heal: if the browser says no modifier is held but we still think
         // one is down remotely, release it first. A single missed key-up must
         // not turn every later character into a shortcut (e.g. Win+L lock).
@@ -6756,6 +6938,37 @@ export class RDPClient {
         const code = key.dataset.code;
         const combo = key.dataset.combo;
         const modifier = key.dataset.modifier;
+        const lockFlag = key.dataset.lock;
+
+        // Lock keys (Caps/Num/Scroll): send a real key press so the remote
+        // toggles its own state, then flip our LED optimistically. The server's
+        // SetKeyboardIndicators callback confirms/corrects the authoritative
+        // state. We do NOT send a separate sync event here - that would toggle
+        // the same lock twice (ghost/double trigger).
+        if (lockFlag) {
+            key.classList.add('pressed');
+            setTimeout(() => key.classList.remove('pressed'), 120);
+            this._sendMessage({
+                type: 'key', action: 'down',
+                key: code, code, keyCode: 0,
+                ctrlKey: false, shiftKey: false, altKey: false, metaKey: false
+            });
+            this._sendMessage({
+                type: 'key', action: 'up',
+                key: code, code, keyCode: 0,
+                ctrlKey: false, shiftKey: false, altKey: false, metaKey: false
+            });
+            if (typeof this._lockState[lockFlag] === 'boolean') {
+                this._lockState[lockFlag] = !this._lockState[lockFlag];
+                this._updateLockKeyIndicators();
+            }
+            if (this._browserLockState && typeof this._browserLockState[lockFlag] === 'boolean') {
+                this._browserLockState[lockFlag] = !this._browserLockState[lockFlag];
+            } else if (this._lockState.capsLock != null && this._lockState.numLock != null) {
+                this._browserLockState = { ...this._lockState };
+            }
+            return;
+        }
         
         // Handle special combos (no tracking needed, instant action)
         if (combo) {
