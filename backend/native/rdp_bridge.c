@@ -98,7 +98,13 @@ typedef struct {
     /* Our custom fields */
     RdpState state;
     char error_msg[MAX_ERROR_LEN];
-    
+    uint32_t session_id;              /* Monotonic id for log correlation */
+
+    /* Diagnostics */
+    uint32_t frames_received;         /* Total frames completed */
+    uint32_t last_frame_ms;           /* Monotonic ms of last completed frame */
+    uint32_t events_dropped;          /* GFX events dropped (queue full) */
+
     /* Frame dimensions (tracked for resize detection) */
     int frame_width;
     int frame_height;
@@ -304,6 +310,32 @@ static int g_session_count = 0;
 static int g_max_sessions = RDP_MAX_SESSIONS_DEFAULT;
 static pthread_mutex_t g_registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_registry_initialized = 0;
+static uint32_t g_next_session_id = 1;   /* Monotonic bridge session id */
+
+/* Expose a short session id for Python-side log correlation. */
+__attribute__((visibility("default")))
+uint32_t rdp_get_session_id(RdpSession* session)
+{
+    if (!session) return 0;
+    return ((BridgeContext*)session)->session_id;
+}
+
+/* Snapshot connection diagnostics (all outputs optional). */
+__attribute__((visibility("default")))
+void rdp_get_diagnostics(RdpSession* session, uint32_t* frames, uint32_t* last_frame_ms,
+                         uint32_t* events_dropped, int* queue_depth)
+{
+    if (!session) return;
+    BridgeContext* ctx = (BridgeContext*)session;
+    if (frames) *frames = ctx->frames_received;
+    if (last_frame_ms) *last_frame_ms = ctx->last_frame_ms;
+    if (events_dropped) *events_dropped = ctx->events_dropped;
+    if (queue_depth) {
+        pthread_mutex_lock(&ctx->gfx_event_mutex);
+        *queue_depth = ctx->gfx_event_count;
+        pthread_mutex_unlock(&ctx->gfx_event_mutex);
+    }
+}
 
 /* Set maximum allowed sessions (called from Python at startup) */
 __attribute__((visibility("default")))
@@ -738,6 +770,12 @@ RdpSession* rdp_create(
     
     BridgeContext* ctx = (BridgeContext*)context;
     ctx->state = RDP_STATE_DISCONNECTED;
+    pthread_mutex_lock(&g_registry_mutex);
+    ctx->session_id = g_next_session_id++;
+    pthread_mutex_unlock(&g_registry_mutex);
+    ctx->frames_received = 0;
+    ctx->last_frame_ms = 0;
+    ctx->events_dropped = 0;
     pthread_mutex_init(&ctx->audio_mutex, NULL);
     pthread_mutex_init(&ctx->opus_mutex, NULL);
     pthread_mutex_init(&ctx->gfx_mutex, NULL);
@@ -905,6 +943,15 @@ RdpSession* rdp_create(
     /* Compression */
     if (!freerdp_settings_set_bool(settings, FreeRDP_CompressionEnabled, TRUE)) goto fail;
     if (!freerdp_settings_set_uint32(settings, FreeRDP_CompressionLevel, 2)) goto fail;
+
+    /* TCP keepalive: detect half-open RDP sockets early instead of waiting for
+     * the default ~2h OS timeout. Keys are deprecated in 3.20's private struct
+     * but the public setter API still accepts them (verified against 3.20.0
+     * headers). Best-effort: failure to set is non-fatal. */
+    freerdp_settings_set_bool(settings, FreeRDP_TcpKeepAlive, TRUE);
+    freerdp_settings_set_uint32(settings, FreeRDP_TcpKeepAliveDelay, 5);
+    freerdp_settings_set_uint32(settings, FreeRDP_TcpKeepAliveInterval, 5);
+    freerdp_settings_set_uint32(settings, FreeRDP_TcpKeepAliveRetries, 5);
     
     /* Disable features we don't need */
     if (!freerdp_settings_set_bool(settings, FreeRDP_Workarea, FALSE)) goto fail;
@@ -1597,6 +1644,7 @@ int rdp_poll(RdpSession* session, int timeout_ms)
     
     rdpContext* context = (rdpContext*)session;
     BridgeContext* ctx = (BridgeContext*)context;
+    rdpSettings* settings = context->settings;
     
     if (ctx->state != RDP_STATE_CONNECTED) {
         return -1;
@@ -1670,7 +1718,14 @@ int rdp_poll(RdpSession* session, int timeout_ms)
     /* Check if connection is still valid */
     if (!freerdp_check_event_handles(context)) {
         UINT32 error = freerdp_get_last_error(context);
-        fprintf(stderr, "[rdp_bridge] freerdp_check_event_handles failed: error=0x%08X\n", error);
+        fprintf(stderr, "[rdp_bridge] session=%u %s:%u DISCONNECT in rdp_poll: "
+                "error=0x%08X (%s), frames=%u, queue=%d\n",
+                ctx->session_id,
+                freerdp_settings_get_string(settings, FreeRDP_ServerHostname)
+                    ? freerdp_settings_get_string(settings, FreeRDP_ServerHostname) : "?",
+                (unsigned)freerdp_settings_get_uint32(settings, FreeRDP_ServerPort),
+                error, freerdp_get_last_error_string(error),
+                ctx->frames_received, ctx->gfx_event_count);
         if (error != FREERDP_ERROR_SUCCESS) {
             snprintf(ctx->error_msg, MAX_ERROR_LEN, "Session error: %s (0x%08X)",
                      freerdp_get_last_error_string(error),
@@ -3606,6 +3661,14 @@ static UINT gfx_on_end_frame(RdpgfxClientContext* context, const RDPGFX_END_FRAM
     /* Update last_completed_frame_id so Python knows a frame finished */
     bctx->last_completed_frame_id = end->frameId;
     pthread_mutex_unlock(&bctx->gfx_mutex);
+
+    /* Diagnostics */
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        bctx->last_frame_ms = (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+    }
+    bctx->frames_received++;
     
     /* Queue END_FRAME event for Python wire format streaming */
     RdpGfxEvent event = {0};

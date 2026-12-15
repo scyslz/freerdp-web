@@ -3152,7 +3152,7 @@ export class RDPClient {
                     this._connectFailed = true;
                 }
             };
-            transport.onclose = () => this._handleDisconnect();
+            transport.onclose = (e) => this._handleDisconnect(e);
             transport.connect().catch((e) => {
                 if (this._pendingConnect) {
                     const reason = (e instanceof Error && e.message) ? e.message : 'Transport error';
@@ -5859,7 +5859,19 @@ export class RDPClient {
         }
     }
 
-    _handleDisconnect() {
+    _handleDisconnect(closeEvent = null) {
+        // Capture WS close diagnostics before tearing state down.
+        const closeCode = closeEvent?.code ?? null;
+        const closeReason = closeEvent?.reason || '';
+        const wasConnected = this._isConnected;
+        const lastRtt = this._lastLatency;
+        const sessionSeconds = this._connectedAt ? Math.round((Date.now() - this._connectedAt) / 1000) : 0;
+        if (wasConnected) {
+            console.warn('[RDPClient] Connection closed:',
+                `code=${closeCode} reason=${JSON.stringify(closeReason)}`,
+                `rtt=${lastRtt}ms session=${sessionSeconds}s`,
+                `reconnectAttempts=${this._reconnectAttempts}`);
+        }
         const failedConnect = !!this._pendingConnect || this._connectFailed;
         if (this._pendingConnect) {
             const reason = this._lastError || 'Connection closed before establishing session';
@@ -5924,6 +5936,11 @@ export class RDPClient {
         this._cleanupGfxWorker();
         
         this._emit('disconnected');
+
+        if (wasConnected && !this._manualDisconnect && closeCode !== 1000) {
+            const why = closeReason || (closeCode === 1006 ? 'connection lost' : `code ${closeCode}`);
+            this._toast(`Disconnected: ${why.slice(0, 60)}`, 'error', 4000);
+        }
 
         if (!this._manualDisconnect && this._autoReconnect) {
             this._scheduleReconnect();

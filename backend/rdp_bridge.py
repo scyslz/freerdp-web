@@ -425,6 +425,13 @@ class NativeLibrary:
         # rdp_sync_keyboard_locks (Caps/Num/Scroll lock state sync)
         lib.rdp_sync_keyboard_locks.argtypes = [c_void_p, c_uint32]
         lib.rdp_sync_keyboard_locks.restype = c_int
+
+        # Diagnostics
+        lib.rdp_get_session_id.argtypes = [c_void_p]
+        lib.rdp_get_session_id.restype = c_uint32
+        lib.rdp_get_diagnostics.argtypes = [c_void_p, POINTER(c_uint32), POINTER(c_uint32),
+                                             POINTER(c_uint32), POINTER(c_int)]
+        lib.rdp_get_diagnostics.restype = None
         
         # Session registry functions
         # rdp_set_max_sessions
@@ -516,6 +523,8 @@ class RDPBridge:
         self._frame_task: Optional[asyncio.Task] = None
         self._audio_task: Optional[asyncio.Task] = None
         self._frame_count = 0
+        # Optional callback(kind, detail) for disconnect diagnostics (set by server).
+        self.disconnect_callback = None
         
         # Frame rate control
         self._target_fps = 60
@@ -583,7 +592,7 @@ class RDPBridge:
                 return False
             
             # Connect (this may block briefly)
-            logger.info(f"Connecting to {self.config.host}:{self.config.port}...")
+            logger.info(f"[{self._log_context()}] Connecting to RDP host...")
             result = await asyncio.get_event_loop().run_in_executor(
                 None, self._lib.rdp_connect, self._session
             )
@@ -591,7 +600,7 @@ class RDPBridge:
             if result != 0:
                 error = self._lib.rdp_get_error(self._session)
                 error_msg = error.decode('utf-8') if error else 'Unknown error'
-                logger.error(f"RDP connection failed: {error_msg}")
+                logger.error(f"[{self._log_context()}] RDP connection failed: {error_msg}")
                 self.last_error = error_msg
                 self._lib.rdp_destroy(self._session)
                 self._session = None
@@ -722,6 +731,47 @@ class RDPBridge:
         except Exception as e:
             logger.error(f"Clipboard send error: {e}")
             return False
+
+    def _log_context(self) -> str:
+        """Short session/host tag for diagnostic logs."""
+        if not self._session or not self._lib:
+            return f"session={id(self) & 0xFFFF:x}"
+        try:
+            sid = self._lib.rdp_get_session_id(self._session)
+        except Exception:
+            sid = 0
+        return (f"session={sid} {self.config.host}:{self.config.port}")
+
+    def _diagnostics_kv(self) -> dict:
+        """Frame/queue snapshot dict for structured disconnect records."""
+        if not self._session or not self._lib:
+            return {}
+        try:
+            frames = c_uint32(); last_ms = c_uint32(); dropped = c_uint32(); depth = c_int()
+            self._lib.rdp_get_diagnostics(self._session, ctypes.byref(frames),
+                                          ctypes.byref(last_ms), ctypes.byref(dropped),
+                                          ctypes.byref(depth))
+            return {
+                'frames': frames.value,
+                'dropped': dropped.value,
+                'queue_depth': depth.value,
+                'last_frame_ms': last_ms.value,
+            }
+        except Exception:
+            return {}
+
+    def _diagnostics(self) -> str:
+        """Frame/queue snapshot string for disconnect logs."""
+        if not self._session or not self._lib:
+            return "frames=n/a queue=n/a"
+        try:
+            frames = c_uint32(); last_ms = c_uint32(); dropped = c_uint32(); depth = c_int()
+            self._lib.rdp_get_diagnostics(self._session, ctypes.byref(frames),
+                                          ctypes.byref(last_ms), ctypes.byref(dropped),
+                                          ctypes.byref(depth))
+            return (f"frames={frames.value} dropped={dropped.value} queue={depth.value}")
+        except Exception:
+            return "frames=n/a queue=n/a"
 
     def sync_keyboard_locks(self, caps_lock: bool, num_lock: bool,
                             scroll_lock: bool) -> bool:
@@ -1020,12 +1070,15 @@ class RDPBridge:
                     None, self._native_poll_and_drain, 16
                 )
                 
-                poll_count += 1                
+                poll_count += 1
                 if result < 0:
                     # Error or disconnected - capture reason and signal shutdown
                     error = self._lib.rdp_get_error(self._session)
                     disconnect_reason = error.decode('utf-8') if error else 'Connection closed'
-                    logger.error(f"RDP poll error: {disconnect_reason}")
+                    logger.error(
+                        f"[{self._log_context()}] RDP poll error: {disconnect_reason}; "
+                        f"{self._diagnostics()}; polls={poll_count}"
+                    )
                     self.running = False  # Signal all loops to stop
                     break
                 
@@ -1099,12 +1152,26 @@ class RDPBridge:
                 logger.error(f"Frame streaming error: {e}")
                 await asyncio.sleep(0)
         
-        logger.info(f"Frame streaming ended after {self._frame_count} frames")
+        logger.info(f"[{self._log_context()}] Frame streaming ended after {self._frame_count} frames; "
+                    f"{self._diagnostics()}; reason={disconnect_reason or 'client/normal'}")
         
         # Server-initiated disconnect: clean up native resources immediately
         # This prevents memory leaks when the RDP server terminates but the
         # WebSocket client is still connected (e.g., server reboot/shutdown).
         # Don't wait for disconnect() to be called from server.py's finally block.
+        if disconnect_reason:
+            detail = {
+                'reason': disconnect_reason,
+                'host': self.config.host,
+                'port': self.config.port,
+                **self._diagnostics_kv(),
+            }
+            logger.error(f"[{self._log_context()}] RDP DISCONNECT: {detail}")
+            if self.disconnect_callback:
+                try:
+                    self.disconnect_callback('rdp', detail)
+                except Exception:
+                    pass
         if disconnect_reason and self._session and self._lib:
             logger.info(f"Server-initiated disconnect: cleaning up native session")
             try:

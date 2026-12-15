@@ -6,7 +6,10 @@ Bridges browser clients to remote Windows VMs via FreeRDP
 import asyncio
 import json
 import logging
+import logging.handlers
 import os
+import time
+from collections import deque
 from http import HTTPStatus
 from typing import Dict, Optional
 
@@ -25,12 +28,45 @@ from webrtc_transport import (
 # Load environment variables
 load_dotenv()
 
-# Configure logging
+# Configure logging. By default logs go to stdout (docker logs). If LOG_FILE
+# is set (or RDP_LOG_FILE), also write to a rotating file at that path so logs
+# can be viewed inside the container (e.g. /app/logs/server.log).
+_log_file = os.getenv('LOG_FILE') or os.getenv('RDP_LOG_FILE') or ''
+_log_handlers = [logging.StreamHandler()]
+if _log_file:
+    try:
+        os.makedirs(os.path.dirname(_log_file) or '.', exist_ok=True)
+        _log_handlers.append(
+            logging.handlers.RotatingFileHandler(
+                _log_file, maxBytes=10 * 1024 * 1024, backupCount=3, encoding='utf-8'
+            )
+        )
+    except Exception as _e:
+        logging.basicConfig(level=logging.INFO,
+                            format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+        logging.getLogger('rdp-server').warning(f'Could not open LOG_FILE={_log_file}: {_e}')
+
 logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    level=getattr(logging, os.getenv('LOG_LEVEL', 'INFO').upper(), logging.INFO),
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=_log_handlers,
 )
 logger = logging.getLogger('rdp-server')
+
+# Ring buffer of recent disconnect events for /diagnostics. Kept small and
+# bounded; does not persist across restarts.
+_disconnect_log: 'deque[dict]' = deque(maxlen=50)
+
+
+def _record_disconnect(kind: str, client_id: int, detail: dict):
+    """Append a disconnect diagnostic record (thread/async safe enough for GIL)."""
+    _disconnect_log.append({
+        'ts': time.time(),
+        'kind': kind,
+        'client_id': client_id,
+        **detail,
+    })
+
 
 # Filter out noisy websocket errors from empty connections (TCP probes, health checks)
 class WebSocketErrorFilter(logging.Filter):
@@ -180,6 +216,15 @@ def process_request(connection, request):
         body = json.dumps({"iceServers": get_ice_servers()}).encode('utf-8')
         return Response(HTTPStatus.OK.value, "OK", headers, body)
 
+    # Recent disconnect diagnostics (ring buffer, no auth - same trust as /health)
+    if request.path == '/diagnostics' or request.path == '/diagnostics/':
+        headers = Headers([("Content-Type", "application/json")])
+        body = json.dumps({
+            "recent_disconnects": list(_disconnect_log),
+            "active_sessions": len(sessions),
+        }).encode('utf-8')
+        return Response(HTTPStatus.OK.value, "OK", headers, body)
+
     # Health check endpoint
     if request.path == '/health' or request.path == '/healthz':
         lib_ok, lib_msg = check_native_library()
@@ -319,6 +364,7 @@ async def handle_client(websocket: ServerConnection):
                     )
                     
                     rdp_bridge = RDPBridge(config, websocket, sender=WebSocketSender(websocket))
+                    rdp_bridge.disconnect_callback = lambda kind, detail: _record_disconnect(kind, client_id, detail)
                     sessions[websocket] = rdp_bridge
                     
                     # Start the RDP session (this will begin streaming frames)
@@ -519,6 +565,12 @@ async def handle_client(websocket: ServerConnection):
             _close_code = websocket.close_code
             _close_reason = websocket.close_reason
             logger.info(f"Client {client_id} WS closed: code={_close_code} reason={_close_reason!r}")
+            _record_disconnect('websocket', client_id, {
+                'close_code': _close_code,
+                'close_reason': (_close_reason or '')[:200],
+                'had_rdp_session': rdp_bridge is not None,
+                'frames': getattr(rdp_bridge, '_frame_count', 0) if rdp_bridge else 0,
+            })
         except Exception:
             pass
         # Cleanup
@@ -545,7 +597,11 @@ async def main():
     logger.info(f"Starting RDP WebSocket server on ws://{host}:{port}")
     logger.info("Health check available at: http://{}:{}/health".format(host, port))
     
-    async with serve(handle_client, host, port, process_request=process_request):
+    # Explicit WS ping/pong so dead peers/proxies are detected quickly rather
+    # than leaving sessions hanging (nginx proxy_read_timeout is already 3600s).
+    # 25s interval well under typical 60s idle timeouts; 20s timeout is strict.
+    async with serve(handle_client, host, port, process_request=process_request,
+                     ping_interval=25, ping_timeout=20, max_size=2**21):
         logger.info("Server is running. Press Ctrl+C to stop.")
         await asyncio.Future()  # Run forever
 

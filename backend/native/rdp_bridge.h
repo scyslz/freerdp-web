@@ -581,6 +581,17 @@ int rdp_clipboard_set_text(RdpSession* session, const char* utf8_text, uint32_t 
  */
 int rdp_sync_keyboard_locks(RdpSession* session, uint32_t sync_flags);
 
+/**
+ * Get a monotonic session id for log correlation.
+ */
+uint32_t rdp_get_session_id(RdpSession* session);
+
+/**
+ * Snapshot frame/queue diagnostics for disconnect reporting.
+ */
+void rdp_get_diagnostics(RdpSession* session, uint32_t* frames, uint32_t* last_frame_ms,
+                         uint32_t* events_dropped, int* queue_depth);
+
 #ifdef __cplusplus
 }
 #endif
