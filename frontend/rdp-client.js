@@ -1490,6 +1490,9 @@ const TEMPLATE = `
                 <button class="rdp-btn rdp-btn-icon rdp-btn-dock" data-collapse-priority="never" title="Move controls (top)" aria-label="Change dock position" aria-haspopup="menu" aria-expanded="false">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18"/><path d="M9 3v6"/></svg>
                 </button>
+                <button class="rdp-btn rdp-btn-icon rdp-btn-minimize" data-collapse-priority="never" title="Hide controls now" aria-label="Hide controls now">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/></svg>
+                </button>
                 <button class="rdp-btn rdp-btn-icon rdp-btn-theme" data-collapse-priority="never" title="Switch to light theme" aria-label="Switch theme" aria-pressed="false">
                     <svg class="rdp-theme-glyph rdp-glyph-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
                     <svg class="rdp-theme-glyph rdp-glyph-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
@@ -2130,6 +2133,7 @@ export class RDPClient {
             hudHandle: $('.rdp-hud-handle'),
             btnPin: $('.rdp-btn-pin'),
             btnDock: $('.rdp-btn-dock'),
+            btnMinimize: $('.rdp-btn-minimize'),
             dockPop: $('.rdp-dock-pop'),
             topbar: $('.rdp-topbar'),
             bottombar: $('.rdp-bottombar'),
@@ -3908,6 +3912,14 @@ export class RDPClient {
 
         // Explicit pin toggle: keeps the HUD on screen regardless of idle time.
         this._el.btnPin?.addEventListener('click', () => this._toggleChromePin());
+
+        // Minimize: immediately fold the HUD away (temporary, does not change
+        // the pin preference). The grip remains to bring it back.
+        this._el.btnMinimize?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this._hideChromeNow();
+        });
+
         this._updatePinButton();
 
         // Dock picker: move the HUD to any screen edge.
@@ -4086,8 +4098,14 @@ export class RDPClient {
     /** Temporarily pin the HUD open (hover, focus, open menu). */
     _pinChrome(pinned) {
         this._chromePinned = !!pinned;
-        if (pinned) this._showChrome(false);
-        else this._scheduleChromeHide();
+        if (pinned) {
+            this._showChrome(false);
+        } else {
+            // Hover/focus ended: drop any hover-based pin and start the hide
+            // timer. A persisted pin (keepChromeVisible) is unaffected because
+            // autohide is disabled entirely in that mode.
+            this._scheduleChromeHide();
+        }
     }
 
     /** True when the node lives inside the floating HUD panel. */
@@ -4109,17 +4127,46 @@ export class RDPClient {
         if (schedule) this._scheduleChromeHide();
     }
 
+    /**
+     * Hide the HUD immediately (used by the minimize button). Clears any
+     * pending timer and any transient hover/focus pin so nothing reopens it
+     * until the user explicitly uses the grip. Does not change the persistent
+     * pin preference.
+     */
+    _hideChromeNow() {
+        if (this._chromeHideTimer) {
+            clearTimeout(this._chromeHideTimer);
+            this._chromeHideTimer = null;
+        }
+        this._chromePinned = false;
+        this._el.hudHandle?.blur?.();
+        this._chromeHidden = true;
+        this._el.container.classList.add('rdp-chrome-hidden');
+        this._el.hudHandle?.setAttribute('aria-expanded', 'false');
+        this._emit?.('chromeHidden', { reason: 'minimize' });
+    }
+
     _scheduleChromeHide() {
         if (this._chromeHideTimer) clearTimeout(this._chromeHideTimer);
         if (!this._chromeAutohideEnabled() || this._chromePinned) return;
         this._chromeHideTimer = setTimeout(() => {
             this._chromeHideTimer = null;
             if (!this._chromeAutohideEnabled() || this._chromePinned) return;
-            // Never hide under a pointer that is resting on the panel.
-            if (this._el.hud?.matches(':hover')) return;
-            this._chromeHidden = true;
-            this._el.container.classList.add('rdp-chrome-hidden');
-            this._el.hudHandle?.setAttribute('aria-expanded', 'false');
+            // If the pointer is resting on the HUD, don't hide under it. Re-arm
+            // a short check instead of giving up: the previous implementation
+            // simply returned here, so if mouseleave never arrived (pointer
+            // left the window abruptly, touch, iframe) the toolbar stayed
+            // visible forever - the "wait ages to shrink" complaint.
+            if (this._el.hud?.matches(':hover')) {
+                this._chromeHideTimer = setTimeout(() => {
+                    this._chromeHideTimer = null;
+                    if (!this._chromeAutohideEnabled() || this._chromePinned) return;
+                    if (this._el.hud?.matches(':hover')) return;
+                    this._hideChromeNow();
+                }, Math.min(400, this._chromeHideDelay));
+                return;
+            }
+            this._hideChromeNow();
         }, this._chromeHideDelay);
     }
 
