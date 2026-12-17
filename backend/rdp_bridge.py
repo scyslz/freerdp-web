@@ -52,6 +52,9 @@ class RDPConfig:
     width: int = 1280
     height: int = 720
     color_depth: int = 32
+    # Negotiate AVC444 (requires server-side transcode to 4:2:0). Default off:
+    # AVC420 passthrough is cheaper, lower latency and avoids re-encode loss.
+    avc444: bool = False
 
 
 # Mouse button flags (matching native library)
@@ -97,6 +100,15 @@ RDP_GFX_CODEC_AVC444 = 0x000B
 RDP_GFX_CODEC_AVC444v2 = 0x000E
 RDP_GFX_CODEC_PROGRESSIVE = 0x000C
 RDP_GFX_CODEC_PROGRESSIVE_V2 = 0x000D
+
+# "Primary" codec rank: a session mixes ClearCodec/Planar tiles with a main
+# video codec; only report upgrades so the HUD shows the main codec.
+_CODEC_RANK = {
+    RDP_GFX_CODEC_CLEARCODEC: 1, 0x0004: 1,  # Planar
+    RDP_GFX_CODEC_PROGRESSIVE: 2, RDP_GFX_CODEC_PROGRESSIVE_V2: 2,
+    RDP_GFX_CODEC_AVC420: 3,
+    RDP_GFX_CODEC_AVC444: 4, RDP_GFX_CODEC_AVC444v2: 4,
+}
 
 # Resolution limits - minimum and maximum allowed screen dimensions
 RDP_MIN_WIDTH = 640
@@ -292,6 +304,11 @@ class NativeLibrary:
         ]
         lib.rdp_create.restype = c_void_p
         
+        # rdp_set_gfx_avc444 (optional: older native builds lack it)
+        if hasattr(lib, 'rdp_set_gfx_avc444'):
+            lib.rdp_set_gfx_avc444.argtypes = [c_void_p, c_int]
+            lib.rdp_set_gfx_avc444.restype = c_int
+
         # rdp_connect
         lib.rdp_connect.argtypes = [c_void_p]
         lib.rdp_connect.restype = c_int
@@ -590,7 +607,11 @@ class RDPBridge:
                 logger.error("Failed to create RDP session")
                 self.last_error = 'Failed to create RDP session'
                 return False
-            
+
+            # Codec selection (must precede rdp_connect)
+            if hasattr(self._lib, 'rdp_set_gfx_avc444'):
+                self._lib.rdp_set_gfx_avc444(self._session, 1 if self.config.avc444 else 0)
+
             # Connect (this may block briefly)
             logger.info(f"[{self._log_context()}] Connecting to RDP host...")
             result = await asyncio.get_event_loop().run_in_executor(
@@ -1124,16 +1145,36 @@ class RDPBridge:
                 # Check if GFX/H.264 pipeline is active (for logging only)
                 gfx_active = self._lib.rdp_gfx_is_active(self._session)
                 
-                if gfx_active and not gfx_mode_logged:
-                    codec = self._lib.rdp_gfx_get_codec(self._session)
+                # gfx_codec stays UNCOMPRESSED(0) until the first surface
+                # command, so re-read each poll and report only upgrades.
+                codec = self._lib.rdp_gfx_get_codec(self._session) if gfx_active else 0
+                rank = _CODEC_RANK.get(codec, 1) if codec else 0
+                if gfx_active and rank > gfx_mode_logged:
                     codec_name = {
                         RDP_GFX_CODEC_AVC420: "AVC420",
                         RDP_GFX_CODEC_AVC444: "AVC444", 
                         RDP_GFX_CODEC_AVC444v2: "AVC444v2",
                         RDP_GFX_CODEC_PROGRESSIVE: "Progressive",
+                        RDP_GFX_CODEC_PROGRESSIVE_V2: "Progressive v2",
+                        RDP_GFX_CODEC_CLEARCODEC: "ClearCodec",
+                        0x0004: "Planar",
                     }.get(codec, f"Unknown({codec})")
                     logger.info(f"GFX pipeline active with codec: {codec_name}")
-                    gfx_mode_logged = True
+                    gfx_mode_logged = rank
+                    if self.sender:
+                        try:
+                            await self.sender.send_text(json.dumps({
+                                'type': 'sessionInfo',
+                                'gfx': True,
+                                'codec': codec_name,
+                                'avc444Requested': bool(self.config.avc444),
+                                'transcoded': bool(self.config.avc444) and codec in (
+                                    RDP_GFX_CODEC_AVC444, RDP_GFX_CODEC_AVC444v2),
+                                'width': self.config.width,
+                                'height': self.config.height,
+                            }))
+                        except Exception as e:
+                            logger.debug(f"Could not send sessionInfo: {e}")
                 
                 # WIRE-THROUGH MODE: Consume GFX events from queue.
                 # VIDEO_FRAME events (H.264/Progressive) are now in the GFX queue

@@ -49,6 +49,7 @@
 #include <freerdp/input.h>
 #include <freerdp/update.h>
 #include <freerdp/codec/region.h>
+#include <freerdp/codec/h264.h>
 
 /* FFmpeg for AVC444 transcoding (4:4:4 → 4:2:0) */
 #include <libavcodec/avcodec.h>
@@ -161,16 +162,22 @@ typedef struct {
     int opus_channels;
     volatile int opus_initialized;
     
-    /* AVC444 transcoder (4:4:4 → 4:2:0 for browser compatibility) */
-    AVCodecContext* avc_decoder_luma;
-    AVCodecContext* avc_decoder_chroma;
+    /* AVC444 transcoder (4:4:4 → 4:2:0 for browser compatibility).
+     * FreeRDP's avc444_decompress() handles LC + the MS-RDPEGFX auxiliary
+     * chroma layout and paints into a persistent surface-sized BGRA canvas;
+     * we then re-encode the WHOLE surface as a self-contained AVC420 stream. */
+    H264_CONTEXT* avc_h264;        /* FreeRDP AVC444 decoder (keeps 4:4:4 state) */
+    uint8_t* avc_canvas;           /* BGRA32, avc_enc_w x avc_enc_h */
+    uint32_t avc_canvas_stride;
+    int avc_surf_w, avc_surf_h;    /* Actual surface size */
+    int avc_enc_w, avc_enc_h;      /* Even-aligned encoder size */
+    uint16_t avc_surface_id;
+    bool avc_force_idr;            /* Next encoded frame must be IDR */
     AVCodecContext* avc_encoder;
     struct SwsContext* sws_ctx;
-    AVFrame* decoded_frame_luma;
-    AVFrame* decoded_frame_chroma;
-    AVFrame* combined_frame;       /* Combined YUV444 */
     AVFrame* output_frame;         /* Converted YUV420 */
     AVPacket* encode_pkt;
+    int64_t avc_pts;
     bool transcoder_initialized;
     
     /* Planar codec decoder (thread-safe, no GDI dependency)
@@ -228,12 +235,15 @@ static void queue_webp_tile(BridgeContext* ctx, uint16_t surface_id,
                             const uint8_t* bgra_data, int stride);
 
 /* Transcoder forward declarations */
-static bool init_transcoder(BridgeContext* ctx, int width, int height);
+static bool init_transcoder(BridgeContext* ctx, uint16_t surface_id, int width, int height);
 static void cleanup_transcoder(BridgeContext* ctx);
-static bool transcode_avc444(BridgeContext* ctx,
-                             const uint8_t* luma_data, uint32_t luma_size,
-                             const uint8_t* chroma_data, uint32_t chroma_size,
+static bool transcode_avc444(BridgeContext* ctx, const RDPGFX_SURFACE_COMMAND* cmd,
                              uint8_t** out_data, uint32_t* out_size);
+static bool gfx_handle_avc_transcoded(BridgeContext* bctx, const RDPGFX_SURFACE_COMMAND* cmd);
+static bool queue_video_frame_event(BridgeContext* bctx, uint32_t frame_id, uint16_t surface_id,
+                                     RdpGfxCodecId codec_id, const RdpRect* rect,
+                                     const uint8_t* nal_data, uint32_t nal_size,
+                                     const uint8_t* chroma_data, uint32_t chroma_size);
 
 /* Deferred GDI pipeline initialization - call from main thread */
 static void maybe_init_gfx_pipeline(BridgeContext* bctx);
@@ -871,12 +881,16 @@ RdpSession* rdp_create(
     /* Enable GFX pipeline with H.264/AVC444 for modern, low-latency graphics.
      * This enables the RDPEGFX channel which carries H.264-encoded frames.
      * Server must have "Prioritize H.264/AVC 444" policy enabled for best results.
-     * TODO: Right now AVC420 and not AVC444 because transcoding causes worse quality in docker.
+     * AVC444 is OFF by default: browsers can only decode 4:2:0, so AVC444 forces a
+     * decode x2 -> combine -> re-encode transcode that discards the extra chroma
+     * anyway (CPU per session + latency + generation loss). With AVC420 only, the
+     * server's H.264 stream is passed through untouched. Opt in per session via
+     * rdp_set_gfx_avc444() before rdp_connect().
      */
     if (!freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, TRUE)) goto fail;
     if (!freerdp_settings_set_bool(settings, FreeRDP_GfxH264, TRUE)) goto fail;
-    if (!freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, TRUE)) goto fail;
-    if (!freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444v2, TRUE)) goto fail;
+    if (!freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, FALSE)) goto fail;
+    if (!freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444v2, FALSE)) goto fail;
     
     /* Progressive codec: Enabled by default for optimal quality.
      * RemoteFX progressive tiles are passed through to browser for WASM decoding. */
@@ -1048,6 +1062,17 @@ static void bridge_format_error(UINT32 error, char* buf, size_t buflen)
         snprintf(buf, buflen, "%s (0x%08X)", desc, error);
     else
         snprintf(buf, buflen, "Connection failed (0x%08X)", error);
+}
+
+int rdp_set_gfx_avc444(RdpSession* session, int enable)
+{
+    rdpContext* context = (rdpContext*)session;
+    if (!context || !context->settings) return -1;
+    BOOL on = enable ? TRUE : FALSE;
+    if (!freerdp_settings_set_bool(context->settings, FreeRDP_GfxAVC444, on)) return -1;
+    if (!freerdp_settings_set_bool(context->settings, FreeRDP_GfxAVC444v2, on)) return -1;
+    fprintf(stderr, "[rdp_bridge] GFX AVC444: %s\n", on ? "enabled (transcode)" : "disabled (AVC420 passthrough)");
+    return 0;
 }
 
 int rdp_connect(RdpSession* session)
@@ -2531,311 +2556,224 @@ int rdp_clipboard_set_text(RdpSession* session, const char* utf8_text, uint32_t 
  * 4. Re-encode to H.264
  * ============================================================================ */
 
-static bool init_transcoder(BridgeContext* ctx, int width, int height)
+static bool init_transcoder(BridgeContext* ctx, uint16_t surface_id, int width, int height)
 {
-    const AVCodec* decoder = avcodec_find_decoder(AV_CODEC_ID_H264);
+    if (width <= 0 || height <= 0) return false;
+
+    /* x264 4:2:0 requires even dimensions; pad the canvas, never truncate. */
+    const int enc_w = (width + 1) & ~1;
+    const int enc_h = (height + 1) & ~1;
+
     const AVCodec* encoder = avcodec_find_encoder(AV_CODEC_ID_H264);
-    
-    if (!decoder || !encoder) {
-        fprintf(stderr, "[rdp_bridge] H.264 codec not found\n");
+    if (!encoder) {
+        fprintf(stderr, "[rdp_bridge] H.264 encoder not found\n");
         return false;
     }
-    
-    /* Luma decoder */
-    ctx->avc_decoder_luma = avcodec_alloc_context3(decoder);
-    if (!ctx->avc_decoder_luma) goto fail;
-    
-    ctx->avc_decoder_luma->thread_count = 2;  /* Low latency */
-    ctx->avc_decoder_luma->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    ctx->avc_decoder_luma->flags2 |= AV_CODEC_FLAG2_FAST;
-    
-    if (avcodec_open2(ctx->avc_decoder_luma, decoder, NULL) < 0) {
-        fprintf(stderr, "[rdp_bridge] Failed to open luma decoder\n");
-        goto fail;
-    }
-    
-    /* Chroma decoder (separate instance for AVC444) */
-    ctx->avc_decoder_chroma = avcodec_alloc_context3(decoder);
-    if (!ctx->avc_decoder_chroma) goto fail;
-    
-    ctx->avc_decoder_chroma->thread_count = 2;
-    ctx->avc_decoder_chroma->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    ctx->avc_decoder_chroma->flags2 |= AV_CODEC_FLAG2_FAST;
-    
-    if (avcodec_open2(ctx->avc_decoder_chroma, decoder, NULL) < 0) {
-        fprintf(stderr, "[rdp_bridge] Failed to open chroma decoder\n");
-        goto fail;
-    }
-    
-    /* H.264 encoder for output (4:2:0) */
+
+    /* FreeRDP AVC444 decoder: handles LC, aux-frame chroma layout and v2. */
+    ctx->avc_h264 = h264_context_new(FALSE);
+    if (!ctx->avc_h264) goto fail;
+    if (!h264_context_reset(ctx->avc_h264, (UINT32)width, (UINT32)height)) goto fail;
+
+    /* Persistent surface canvas: AVC444 commands only update region rects. */
+    ctx->avc_canvas_stride = (uint32_t)enc_w * 4;
+    ctx->avc_canvas = calloc((size_t)ctx->avc_canvas_stride, (size_t)enc_h);
+    if (!ctx->avc_canvas) goto fail;
+
+    /* H.264 4:2:0 encoder sized to the SURFACE (not to the first update rect) */
     ctx->avc_encoder = avcodec_alloc_context3(encoder);
     if (!ctx->avc_encoder) goto fail;
-    
-    ctx->avc_encoder->width = width;
-    ctx->avc_encoder->height = height;
+    ctx->avc_encoder->width = enc_w;
+    ctx->avc_encoder->height = enc_h;
     ctx->avc_encoder->pix_fmt = AV_PIX_FMT_YUV420P;
     ctx->avc_encoder->time_base = (AVRational){1, 60};
     ctx->avc_encoder->framerate = (AVRational){60, 1};
     ctx->avc_encoder->thread_count = 2;
     ctx->avc_encoder->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    ctx->avc_encoder->max_b_frames = 0;  /* No B-frames for low latency */
-    ctx->avc_encoder->gop_size = 60;     /* Keyframe every 60 frames */
-    
-    /* Tune for low latency (zerolatency preset equivalent) */
+    ctx->avc_encoder->max_b_frames = 0;
+    ctx->avc_encoder->gop_size = 120;
+
     AVDictionary* opts = NULL;
     av_dict_set(&opts, "preset", "ultrafast", 0);
     av_dict_set(&opts, "tune", "zerolatency", 0);
     av_dict_set(&opts, "crf", "23", 0);
-    
-    if (avcodec_open2(ctx->avc_encoder, encoder, &opts) < 0) {
-        fprintf(stderr, "[rdp_bridge] Failed to open H.264 encoder\n");
-        av_dict_free(&opts);
+    av_dict_set(&opts, "forced-idr", "1", 0);   /* pict_type=I => real IDR */
+    int ret = avcodec_open2(ctx->avc_encoder, encoder, &opts);
+    av_dict_free(&opts);
+    if (ret < 0) {
+        fprintf(stderr, "[rdp_bridge] Failed to open H.264 encoder: %d\n", ret);
         goto fail;
     }
-    av_dict_free(&opts);
-    
-    /* Allocate frames */
-    ctx->decoded_frame_luma = av_frame_alloc();
-    ctx->decoded_frame_chroma = av_frame_alloc();
-    ctx->combined_frame = av_frame_alloc();
+
     ctx->output_frame = av_frame_alloc();
     ctx->encode_pkt = av_packet_alloc();
-    
-    if (!ctx->decoded_frame_luma || !ctx->decoded_frame_chroma || 
-        !ctx->combined_frame || !ctx->output_frame || !ctx->encode_pkt) {
-        goto fail;
-    }
-    
-    /* Setup output frame (YUV420P) */
+    if (!ctx->output_frame || !ctx->encode_pkt) goto fail;
     ctx->output_frame->format = AV_PIX_FMT_YUV420P;
-    ctx->output_frame->width = width;
-    ctx->output_frame->height = height;
-    if (av_frame_get_buffer(ctx->output_frame, 0) < 0) {
-        fprintf(stderr, "[rdp_bridge] Failed to allocate output frame buffer\n");
-        goto fail;
-    }
-    
-    /* Setup combined frame (YUV444P for intermediate) */
-    ctx->combined_frame->format = AV_PIX_FMT_YUV444P;
-    ctx->combined_frame->width = width;
-    ctx->combined_frame->height = height;
-    if (av_frame_get_buffer(ctx->combined_frame, 0) < 0) {
-        fprintf(stderr, "[rdp_bridge] Failed to allocate combined frame buffer\n");
-        goto fail;
-    }
-    
-    /* Create scaler for YUV444 → YUV420 conversion */
-    ctx->sws_ctx = sws_getContext(width, height, AV_PIX_FMT_YUV444P,
-                                   width, height, AV_PIX_FMT_YUV420P,
-                                   SWS_FAST_BILINEAR, NULL, NULL, NULL);
-    if (!ctx->sws_ctx) {
-        fprintf(stderr, "[rdp_bridge] Failed to create scaler context\n");
-        goto fail;
-    }
-    
+    ctx->output_frame->width = enc_w;
+    ctx->output_frame->height = enc_h;
+    if (av_frame_get_buffer(ctx->output_frame, 0) < 0) goto fail;
+
+    /* BGRX32 (FreeRDP) == AV_PIX_FMT_BGR0 in memory order */
+    ctx->sws_ctx = sws_getContext(enc_w, enc_h, AV_PIX_FMT_BGR0,
+                                  enc_w, enc_h, AV_PIX_FMT_YUV420P,
+                                  SWS_BILINEAR, NULL, NULL, NULL);
+    if (!ctx->sws_ctx) goto fail;
+
+    ctx->avc_surface_id = surface_id;
+    ctx->avc_surf_w = width;
+    ctx->avc_surf_h = height;
+    ctx->avc_enc_w = enc_w;
+    ctx->avc_enc_h = enc_h;
+    ctx->avc_pts = 0;
+    ctx->avc_force_idr = true;   /* browser decoder must start on an IDR */
     ctx->transcoder_initialized = true;
+    fprintf(stderr, "[rdp_bridge] AVC444 transcoder ready: surface=%u %dx%d (enc %dx%d)\n",
+            surface_id, width, height, enc_w, enc_h);
     return true;
-    
+
 fail:
-    /* Cleanup on failure */
-    if (ctx->avc_decoder_luma) { avcodec_free_context(&ctx->avc_decoder_luma); }
-    if (ctx->avc_decoder_chroma) { avcodec_free_context(&ctx->avc_decoder_chroma); }
-    if (ctx->avc_encoder) { avcodec_free_context(&ctx->avc_encoder); }
-    if (ctx->decoded_frame_luma) { av_frame_free(&ctx->decoded_frame_luma); }
-    if (ctx->decoded_frame_chroma) { av_frame_free(&ctx->decoded_frame_chroma); }
-    if (ctx->combined_frame) { av_frame_free(&ctx->combined_frame); }
-    if (ctx->output_frame) { av_frame_free(&ctx->output_frame); }
-    if (ctx->encode_pkt) { av_packet_free(&ctx->encode_pkt); }
-    if (ctx->sws_ctx) { sws_freeContext(ctx->sws_ctx); ctx->sws_ctx = NULL; }
+    fprintf(stderr, "[rdp_bridge] AVC444 transcoder init failed (%dx%d)\n", width, height);
+    cleanup_transcoder(ctx);
     return false;
 }
 
 static void cleanup_transcoder(BridgeContext* ctx)
 {
-    if (ctx->avc_decoder_luma) { avcodec_free_context(&ctx->avc_decoder_luma); }
-    if (ctx->avc_decoder_chroma) { avcodec_free_context(&ctx->avc_decoder_chroma); }
+    if (ctx->avc_h264) { h264_context_free(ctx->avc_h264); ctx->avc_h264 = NULL; }
+    if (ctx->avc_canvas) { free(ctx->avc_canvas); ctx->avc_canvas = NULL; }
     if (ctx->avc_encoder) { avcodec_free_context(&ctx->avc_encoder); }
-    if (ctx->decoded_frame_luma) { av_frame_free(&ctx->decoded_frame_luma); }
-    if (ctx->decoded_frame_chroma) { av_frame_free(&ctx->decoded_frame_chroma); }
-    if (ctx->combined_frame) { av_frame_free(&ctx->combined_frame); }
     if (ctx->output_frame) { av_frame_free(&ctx->output_frame); }
     if (ctx->encode_pkt) { av_packet_free(&ctx->encode_pkt); }
     if (ctx->sws_ctx) { sws_freeContext(ctx->sws_ctx); ctx->sws_ctx = NULL; }
+    ctx->avc_canvas_stride = 0;
+    ctx->avc_surf_w = ctx->avc_surf_h = 0;
+    ctx->avc_enc_w = ctx->avc_enc_h = 0;
+    ctx->avc_force_idr = false;
     ctx->transcoder_initialized = false;
 }
 
-/* Transcode AVC444 (luma + chroma streams) to standard 4:2:0 H.264 */
-static bool transcode_avc444(BridgeContext* ctx,
-                             const uint8_t* luma_data, uint32_t luma_size,
-                             const uint8_t* chroma_data, uint32_t chroma_size,
+/* Decode one AVC444/AVC444v2/AVC420 surface command into the surface canvas,
+ * then re-encode the whole canvas as a standalone AVC420 access unit.
+ * On ANY failure the frame is dropped (never passed through raw — that would
+ * splice a foreign bitstream into the browser's decoder) and the next encoded
+ * frame is forced to be an IDR so the browser resynchronises cleanly. */
+static bool transcode_avc444(BridgeContext* ctx, const RDPGFX_SURFACE_COMMAND* cmd,
                              uint8_t** out_data, uint32_t* out_size)
 {
-    if (!ctx->transcoder_initialized) {
-        fprintf(stderr, "[rdp_bridge] Transcoder not initialized\n");
+    *out_data = NULL;
+    *out_size = 0;
+    if (!ctx->transcoder_initialized || !cmd || !cmd->extra) return false;
+
+    INT32 rc;
+    if (cmd->codecId == RDPGFX_CODECID_AVC420) {
+        const RDPGFX_AVC420_BITMAP_STREAM* bs = cmd->extra;
+        rc = avc420_decompress(ctx->avc_h264, bs->data, bs->length,
+                               ctx->avc_canvas, PIXEL_FORMAT_BGRX32, ctx->avc_canvas_stride,
+                               (UINT32)ctx->avc_surf_w, (UINT32)ctx->avc_surf_h,
+                               bs->meta.regionRects, bs->meta.numRegionRects);
+    } else {
+        const RDPGFX_AVC444_BITMAP_STREAM* bs = cmd->extra;
+        rc = avc444_decompress(ctx->avc_h264, (BYTE)bs->LC,
+                               bs->bitstream[0].meta.regionRects, bs->bitstream[0].meta.numRegionRects,
+                               bs->bitstream[0].data, bs->bitstream[0].length,
+                               bs->bitstream[1].meta.regionRects, bs->bitstream[1].meta.numRegionRects,
+                               bs->bitstream[1].data, bs->bitstream[1].length,
+                               ctx->avc_canvas, PIXEL_FORMAT_BGRX32, ctx->avc_canvas_stride,
+                               (UINT32)ctx->avc_surf_w, (UINT32)ctx->avc_surf_h,
+                               cmd->codecId);
+    }
+    if (rc < 0) {
+        fprintf(stderr, "[rdp_bridge] AVC decode failed (codec=0x%04X rc=%d), dropping frame\n",
+                cmd->codecId, rc);
+        ctx->avc_force_idr = true;
         return false;
     }
-    
-    AVPacket* pkt = av_packet_alloc();
-    if (!pkt) return false;
-    
-    int ret;
-    bool got_luma = false;
-    bool got_chroma = false;
-    
-    /* Decode luma stream */
-    pkt->data = (uint8_t*)luma_data;
-    pkt->size = luma_size;
-    
-    ret = avcodec_send_packet(ctx->avc_decoder_luma, pkt);
-    if (ret < 0 && ret != AVERROR(EAGAIN)) {
-        av_packet_free(&pkt);
+
+    /* BGRX canvas -> YUV420P */
+    if (av_frame_make_writable(ctx->output_frame) < 0) {
+        ctx->avc_force_idr = true;
         return false;
     }
-    
-    ret = avcodec_receive_frame(ctx->avc_decoder_luma, ctx->decoded_frame_luma);
-    if (ret == 0) {
-        got_luma = true;
-    }
-    
-    /* Decode chroma stream if present */
-    if (chroma_data && chroma_size > 0) {
-        pkt->data = (uint8_t*)chroma_data;
-        pkt->size = chroma_size;
-        
-        ret = avcodec_send_packet(ctx->avc_decoder_chroma, pkt);
-        if (ret == 0 || ret == AVERROR(EAGAIN)) {
-            ret = avcodec_receive_frame(ctx->avc_decoder_chroma, ctx->decoded_frame_chroma);
-            if (ret == 0) {
-                got_chroma = true;
-            }
-        }
-    }
-    
-    av_packet_free(&pkt);
-    
-    if (!got_luma) {
-        /* No frame decoded yet (buffering), pass through luma data as-is
-         * This happens during initial keyframe build-up */
-        *out_data = malloc(luma_size);
-        if (*out_data) {
-            memcpy(*out_data, luma_data, luma_size);
-            *out_size = luma_size;
-            return true;
-        }
-        return false;
-    }
-    
-    /* Combine luma and chroma into YUV444 frame */
-    AVFrame* luma = ctx->decoded_frame_luma;
-    AVFrame* combined = ctx->combined_frame;
-    
-    /* Safety check: ensure decoded frame fits in our pre-allocated buffers.
-     * If the frame dimensions changed (e.g., after resize), we need to bail out
-     * rather than cause a buffer overflow. The transcoder should be reset on resize. */
-    if (luma->width > combined->width || luma->height > combined->height) {
-        fprintf(stderr, "[rdp_bridge] Transcoder dimension mismatch: decoded=%dx%d, buffer=%dx%d\n",
-                luma->width, luma->height, combined->width, combined->height);
-        /* Pass through luma data as-is rather than crash */
-        *out_data = malloc(luma_size);
-        if (*out_data) {
-            memcpy(*out_data, luma_data, luma_size);
-            *out_size = luma_size;
-            return true;
-        }
-        return false;
-    }
-    
-    /* Copy Y plane from luma frame */
-    for (int y = 0; y < luma->height; y++) {
-        memcpy(combined->data[0] + y * combined->linesize[0],
-               luma->data[0] + y * luma->linesize[0],
-               luma->width);
-    }
-    
-    if (got_chroma) {
-        /* AVC444: Use decoded chroma for U/V at full resolution */
-        AVFrame* chroma = ctx->decoded_frame_chroma;
-        
-        /* Safety check for chroma dimensions */
-        if (chroma->width > combined->width || chroma->height > combined->height) {
-            fprintf(stderr, "[rdp_bridge] Chroma dimension mismatch: %dx%d vs %dx%d\n",
-                    chroma->width, chroma->height, combined->width, combined->height);
-            /* Skip chroma copy, use luma-only fallback below */
-            got_chroma = false;
-        }
-        
-        if (got_chroma) {
-            /* The chroma stream contains U and V at full resolution */
-            for (int y = 0; y < chroma->height; y++) {
-                /* Copy U plane */
-                memcpy(combined->data[1] + y * combined->linesize[1],
-                       chroma->data[1] + y * chroma->linesize[1],
-                       chroma->width);
-                /* Copy V plane */
-                memcpy(combined->data[2] + y * combined->linesize[2],
-                       chroma->data[2] + y * chroma->linesize[2],
-                       chroma->width);
-            }
-        }
-    }
-    
-    if (!got_chroma) {
-        /* No chroma: upscale 4:2:0 chroma from luma frame to 4:4:4 */
-        for (int y = 0; y < luma->height; y++) {
-            for (int x = 0; x < luma->width; x++) {
-                int src_y = y / 2;
-                int src_x = x / 2;
-                if (src_y < luma->height / 2 && src_x < luma->width / 2) {
-                    combined->data[1][y * combined->linesize[1] + x] =
-                        luma->data[1][src_y * luma->linesize[1] + src_x];
-                    combined->data[2][y * combined->linesize[2] + x] =
-                        luma->data[2][src_y * luma->linesize[2] + src_x];
-                }
-            }
-        }
-    }
-    
-    /* Convert YUV444 → YUV420 */
-    av_frame_make_writable(ctx->output_frame);
-    sws_scale(ctx->sws_ctx,
-              (const uint8_t* const*)combined->data, combined->linesize,
-              0, combined->height,
+    const uint8_t* src[4] = { ctx->avc_canvas, NULL, NULL, NULL };
+    const int src_stride[4] = { (int)ctx->avc_canvas_stride, 0, 0, 0 };
+    sws_scale(ctx->sws_ctx, src, src_stride, 0, ctx->avc_enc_h,
               ctx->output_frame->data, ctx->output_frame->linesize);
-    
-    ctx->output_frame->pts = luma->pts;
-    
-    /* Encode to H.264 */
-    ret = avcodec_send_frame(ctx->avc_encoder, ctx->output_frame);
+
+    AVFrame* of = ctx->output_frame;
+    of->pts = ctx->avc_pts++;
+    if (ctx->avc_force_idr) {
+        of->pict_type = AV_PICTURE_TYPE_I;
+        of->flags |= AV_FRAME_FLAG_KEY;
+    } else {
+        of->pict_type = AV_PICTURE_TYPE_NONE;
+        of->flags &= ~AV_FRAME_FLAG_KEY;
+    }
+
+    int ret = avcodec_send_frame(ctx->avc_encoder, of);
     if (ret < 0) {
         fprintf(stderr, "[rdp_bridge] Encode send failed: %d\n", ret);
+        ctx->avc_force_idr = true;
         return false;
     }
-    
     ret = avcodec_receive_packet(ctx->avc_encoder, ctx->encode_pkt);
-    if (ret == AVERROR(EAGAIN)) {
-        /* Encoder buffering - pass through luma */
-        *out_data = malloc(luma_size);
-        if (*out_data) {
-            memcpy(*out_data, luma_data, luma_size);
-            *out_size = luma_size;
-            return true;
-        }
-        return false;
-    } else if (ret < 0) {
-        fprintf(stderr, "[rdp_bridge] Encode receive failed: %d\n", ret);
+    if (ret < 0) {
+        /* zerolatency should never buffer; treat EAGAIN as a dropped frame */
+        if (ret != AVERROR(EAGAIN))
+            fprintf(stderr, "[rdp_bridge] Encode receive failed: %d\n", ret);
+        ctx->avc_force_idr = true;
         return false;
     }
-    
-    /* Copy encoded data */
+
     *out_data = malloc(ctx->encode_pkt->size);
     if (!*out_data) {
         av_packet_unref(ctx->encode_pkt);
+        ctx->avc_force_idr = true;
         return false;
     }
     memcpy(*out_data, ctx->encode_pkt->data, ctx->encode_pkt->size);
-    *out_size = ctx->encode_pkt->size;
-    
+    *out_size = (uint32_t)ctx->encode_pkt->size;
+    if (ctx->encode_pkt->flags & AV_PKT_FLAG_KEY)
+        ctx->avc_force_idr = false;
     av_packet_unref(ctx->encode_pkt);
+    return true;
+}
+
+/* Route an H.264 surface command through the transcoder. Returns true if it
+ * was handled (queued or deliberately dropped); false => caller passes through. */
+static bool gfx_handle_avc_transcoded(BridgeContext* bctx, const RDPGFX_SURFACE_COMMAND* cmd)
+{
+    const uint16_t sid = (uint16_t)cmd->surfaceId;
+    const bool is444 = (cmd->codecId == RDPGFX_CODECID_AVC444 ||
+                        cmd->codecId == RDPGFX_CODECID_AVC444v2);
+
+    /* AVC420 commands go through the transcoder only while it owns this
+     * surface, so the browser never sees two interleaved bitstreams. */
+    if (!is444 && !(bctx->transcoder_initialized && bctx->avc_surface_id == sid))
+        return false;
+
+    if (sid >= RDP_MAX_GFX_SURFACES || !bctx->surfaces[sid].active)
+        return true;   /* unknown surface: drop */
+    const int sw = (int)bctx->surfaces[sid].width;
+    const int sh = (int)bctx->surfaces[sid].height;
+
+    if (bctx->transcoder_initialized &&
+        (bctx->avc_surface_id != sid || bctx->avc_surf_w != sw || bctx->avc_surf_h != sh)) {
+        cleanup_transcoder(bctx);
+    }
+    if (!bctx->transcoder_initialized && !init_transcoder(bctx, sid, sw, sh))
+        return true;   /* cannot transcode; dropping beats corrupting the stream */
+
+    uint8_t* out = NULL;
+    uint32_t out_size = 0;
+    if (transcode_avc444(bctx, cmd, &out, &out_size)) {
+        /* Whole-surface update: the encoded picture covers the entire canvas */
+        RdpRect full = { .x = 0, .y = 0,
+                         .width = (uint32_t)bctx->avc_enc_w,
+                         .height = (uint32_t)bctx->avc_enc_h };
+        queue_video_frame_event(bctx, bctx->current_frame_id, sid,
+                                RDP_GFX_CODEC_AVC420, &full, out, out_size, NULL, 0);
+        free(out);
+    }
     return true;
 }
 
@@ -2997,7 +2935,13 @@ static UINT gfx_on_delete_surface(RdpgfxClientContext* context, const RDPGFX_DEL
     }
     
     pthread_mutex_unlock(&bctx->gfx_mutex);
-    
+
+    /* Drop AVC444 transcoder state bound to this surface; a recreated surface
+     * starts a fresh 4:4:4 decode + IDR-first encode. */
+    if (bctx->transcoder_initialized && bctx->avc_surface_id == del->surfaceId) {
+        cleanup_transcoder(bctx);
+    }
+
     /* Queue DELETE_SURFACE event for Python wire format streaming */
     RdpGfxEvent event = {0};
     event.type = RDP_GFX_EVENT_DELETE_SURFACE;
@@ -3320,35 +3264,6 @@ static bool queue_video_frame_event(BridgeContext* bctx, uint32_t frame_id, uint
     uint32_t output_nal_size = nal_size;
     uint8_t* transcoded_data = NULL;
     
-    /* For AVC444: transcode to 4:2:0 for browser compatibility */
-    if ((codec_id == RDP_GFX_CODEC_AVC444 || codec_id == RDP_GFX_CODEC_AVC444v2) 
-        && chroma_data && chroma_size > 0) {
-        
-        /* Initialize transcoder on first frame */
-        if (!bctx->transcoder_initialized) {
-            int width = rect->width > 0 ? rect->width : bctx->frame_width;
-            int height = rect->height > 0 ? rect->height : bctx->frame_height;
-            if (width <= 0 || height <= 0) {
-                width = 1920;
-                height = 1080;
-            }
-            if (!init_transcoder(bctx, width, height)) {
-                fprintf(stderr, "[rdp_bridge] Transcoder init failed, passing through luma only\n");
-            }
-        }
-        
-        /* Transcode AVC444 → AVC420 */
-        if (bctx->transcoder_initialized) {
-            uint32_t new_size = 0;
-            if (transcode_avc444(bctx, nal_data, nal_size, chroma_data, chroma_size,
-                                 &transcoded_data, &new_size)) {
-                output_nal = transcoded_data;
-                output_nal_size = new_size;
-                codec_id = RDP_GFX_CODEC_AVC420;  /* Now it's 4:2:0 */
-            }
-        }
-    }
-    
     /* Build GFX event with video frame data */
     RdpGfxEvent event = {0};
     event.type = RDP_GFX_EVENT_VIDEO_FRAME;
@@ -3412,6 +3327,7 @@ static UINT gfx_on_surface_command(RdpgfxClientContext* context, const RDPGFX_SU
         case RDPGFX_CODECID_AVC420: {
             /* AVC420: Single H.264 stream in YUV 4:2:0 */
             const RDPGFX_AVC420_BITMAP_STREAM* avc420 = cmd->extra;
+            if (gfx_handle_avc_transcoded(bctx, cmd)) break;
             if (avc420 && avc420->data && avc420->length > 0) {
                 queue_video_frame_event(bctx, bctx->current_frame_id, cmd->surfaceId,
                                 RDP_GFX_CODEC_AVC420, &rect,
@@ -3427,33 +3343,8 @@ static UINT gfx_on_surface_command(RdpgfxClientContext* context, const RDPGFX_SU
              * - LC field indicating stream configuration
              * - First AVC420 stream (typically luma)
              * - Second AVC420 stream (typically chroma) */
-            const RDPGFX_AVC444_BITMAP_STREAM* avc444 = cmd->extra;
-            if (avc444) {
-                const uint8_t* luma_data = NULL;
-                uint32_t luma_size = 0;
-                const uint8_t* chroma_data = NULL;
-                uint32_t chroma_size = 0;
-                
-                /* First stream (usually luma/main) */
-                if (avc444->bitstream[0].data && avc444->bitstream[0].length > 0) {
-                    luma_data = avc444->bitstream[0].data;
-                    luma_size = avc444->bitstream[0].length;
-                }
-                
-                /* Second stream (usually chroma for 4:4:4) */
-                if (avc444->bitstream[1].data && avc444->bitstream[1].length > 0) {
-                    chroma_data = avc444->bitstream[1].data;
-                    chroma_size = avc444->bitstream[1].length;
-                }
-                
-                if (luma_data) {
-                    RdpGfxCodecId codec = (cmd->codecId == RDPGFX_CODECID_AVC444v2) 
-                                          ? RDP_GFX_CODEC_AVC444v2 : RDP_GFX_CODEC_AVC444;
-                    queue_video_frame_event(bctx, bctx->current_frame_id, cmd->surfaceId,
-                                    codec, &rect, luma_data, luma_size,
-                                    chroma_data, chroma_size);
-                }
-            }
+            /* LC / aux-chroma layout / v2 handled by FreeRDP avc444_decompress */
+            gfx_handle_avc_transcoded(bctx, cmd);
             break;
         }
         

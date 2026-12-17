@@ -220,8 +220,16 @@ RdpSession* rdp_create(
 );
 
 /**
+ * Enable/disable AVC444/AVC444v2 negotiation (default: disabled -> AVC420
+ * passthrough, no server-side transcoding). Must be called before rdp_connect().
+ *
+ * @return 0 on success, -1 on failure
+ */
+int rdp_set_gfx_avc444(RdpSession* session, int enable);
+
+/**
  * Connect to the RDP server
- * 
+ *
  * @param session   Session handle from rdp_create()
  * @return          0 on success, negative error code on failure
  */

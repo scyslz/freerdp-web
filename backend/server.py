@@ -201,6 +201,13 @@ def check_native_library() -> tuple[bool, str]:
         return False, str(e)
 
 
+def _resolve_avc444(client_value) -> bool:
+    """Client setting wins; otherwise fall back to RDP_ENABLE_AVC444 (default off)."""
+    if isinstance(client_value, bool):
+        return client_value
+    return os.getenv('RDP_ENABLE_AVC444', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
 def process_request(connection, request):
     """
     Handle non-WebSocket HTTP requests.
@@ -360,7 +367,8 @@ async def handle_client(websocket: ServerConnection):
                         username=data['username'],
                         password=data['password'],
                         width=data.get('width', 1280),
-                        height=data.get('height', 720)
+                        height=data.get('height', 720),
+                        avc444=_resolve_avc444(data.get('avc444')),
                     )
                     
                     rdp_bridge = RDPBridge(config, websocket, sender=WebSocketSender(websocket))

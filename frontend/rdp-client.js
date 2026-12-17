@@ -39,6 +39,26 @@ import { WsTransport, RtcMediaTransport, getTransportModeFromQuery, getStunUrlsF
 const RDP_CLIENT_BASE_URL = new URL('./', import.meta.url).href;
 
 const RDP_REMEMBER_KEY = 'rdp-client:connection';
+const RDP_SETTINGS_KEY = 'rdp-client:settings';
+
+/**
+ * Declarative settings schema rendered by the HUD settings panel.
+ * Add new entries here; `apply` (optional) runs on load and on change.
+ * `reconnect: true` marks settings that only take effect on the next connect.
+ */
+const RDP_SETTINGS_SCHEMA = [
+    {
+        key: 'avc444', type: 'toggle', default: false, reconnect: true,
+        label: 'AVC444 (4:4:4 color)',
+        hint: 'Server-side transcode. Higher CPU/latency; off = AVC420 passthrough.',
+    },
+    {
+        key: 'chromeHideDelayMs', type: 'select', default: 2000,
+        label: 'Auto-hide controls after',
+        options: [[1000, '1 s'], [2000, '2 s'], [5000, '5 s'], [10000, '10 s']],
+        apply: (client, v) => { client.options.chromeHideDelayMs = Number(v); },
+    },
+];
 
 // ============================================================
 // STYLES - Shadow DOM isolated styles (uses CSS custom properties for theming)
@@ -1035,6 +1055,41 @@ input:focus-visible,
 .rdp-dock-item svg { width: 16px; height: 16px; flex-shrink: 0; color: var(--rdp-text-muted); }
 .rdp-dock-item.active svg { color: var(--rdp-accent); }
 
+/* -------------------------------------------------- Settings panel */
+.rdp-settings-pop {
+    position: absolute;
+    width: 260px;
+    background: var(--rdp-elevated);
+    border: 1px solid var(--rdp-border);
+    border-radius: var(--rdp-border-radius-lg);
+    box-shadow: var(--rdp-shadow-2);
+    padding: var(--rdp-space-2);
+    z-index: 60;
+    display: none;
+    flex-direction: column;
+    gap: var(--rdp-space-2);
+    color: var(--rdp-text);
+    font-size: var(--rdp-font-size-small);
+    animation: rdp-pop-in var(--rdp-duration) var(--rdp-ease);
+}
+.rdp-settings-pop.open { display: flex; }
+.rdp-container[data-hud-dock="top"] .rdp-settings-pop { top: calc(100% + var(--rdp-space-2)); right: 0; }
+.rdp-container[data-hud-dock="bottom"] .rdp-settings-pop { bottom: calc(100% + var(--rdp-space-2)); right: 0; }
+.rdp-container[data-hud-dock="left"] .rdp-settings-pop { left: calc(100% + var(--rdp-space-2)); bottom: 0; }
+.rdp-container[data-hud-dock="right"] .rdp-settings-pop { right: calc(100% + var(--rdp-space-2)); bottom: 0; }
+.rdp-settings-title { font-weight: 600; padding: 0 var(--rdp-space-1); }
+.rdp-settings-row {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: var(--rdp-space-2); padding: var(--rdp-space-1);
+    border-radius: var(--rdp-border-radius);
+}
+.rdp-settings-row:hover { background: var(--rdp-btn-hover); }
+.rdp-settings-label { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.rdp-settings-hint { color: var(--rdp-text-muted); font-size: 11px; line-height: 1.3; }
+.rdp-settings-row select { font: inherit; color: inherit; background: var(--rdp-surface); border: 1px solid var(--rdp-border); border-radius: var(--rdp-border-radius); padding: 2px 4px; }
+.rdp-settings-row input[type="checkbox"] { accent-color: var(--rdp-accent); width: 16px; height: 16px; flex-shrink: 0; }
+.rdp-settings-note { color: var(--rdp-text-muted); font-size: 11px; padding: 0 var(--rdp-space-1); }
+
 /* -------------------------------------------------- Route picker */
 .rdp-route-pop {
     position: absolute;
@@ -1077,6 +1132,11 @@ input:focus-visible,
     text-transform: uppercase;
     color: var(--rdp-text-muted);
     padding: var(--rdp-space-2) var(--rdp-space-2) var(--rdp-space-1);
+}
+.rdp-route-item.rdp-route-info {
+    cursor: default;
+    pointer-events: none;
+    background: transparent;
 }
 
 .rdp-route-item {
@@ -1497,6 +1557,9 @@ const TEMPLATE = `
                     <svg class="rdp-theme-glyph rdp-glyph-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
                     <svg class="rdp-theme-glyph rdp-glyph-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
                 </button>
+                <button class="rdp-btn rdp-btn-icon rdp-btn-settings" data-collapse-priority="never" title="Settings" aria-label="Settings" aria-haspopup="dialog" aria-expanded="false">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+                </button>
                 <div class="rdp-overflow-container">
                     <button class="rdp-btn rdp-btn-icon rdp-btn-overflow" title="More options" aria-label="More options" aria-haspopup="true" aria-expanded="false">
                         <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>
@@ -1516,6 +1579,7 @@ const TEMPLATE = `
 
         <div class="rdp-route-pop"></div>
         <div class="rdp-dock-pop" role="menu" aria-label="Dock position"></div>
+        <div class="rdp-settings-pop" role="dialog" aria-label="Settings"></div>
     </div>
 
     <div class="rdp-screen-wrapper">
@@ -2151,6 +2215,8 @@ export class RDPClient {
             btnDock: $('.rdp-btn-dock'),
             btnMinimize: $('.rdp-btn-minimize'),
             dockPop: $('.rdp-dock-pop'),
+            btnSettings: $('.rdp-btn-settings'),
+            settingsPop: $('.rdp-settings-pop'),
             topbar: $('.rdp-topbar'),
             bottombar: $('.rdp-bottombar'),
             screen: $('.rdp-screen'),
@@ -3154,7 +3220,8 @@ export class RDPClient {
                     username: credentials.user,
                     password: credentials.pass,
                     width,
-                    height
+                    height,
+                    avc444: !!this.getSetting?.('avc444')
                 });
 
                 console.log('[RDPClient] Connect request to', credentials.host + ':' + (credentials.port || 3389));
@@ -3967,6 +4034,25 @@ export class RDPClient {
             this._hideChromeNow();
         });
 
+        // Settings panel (schema-driven, persisted to localStorage).
+        this._loadSettings();
+        this._el.btnSettings?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this._toggleSettingsPop();
+        });
+        this._shadow.addEventListener('click', (e) => {
+            if (!this._settingsPopOpen) return;
+            const path = e.composedPath();
+            if (path.includes(this._el.settingsPop) || path.includes(this._el.btnSettings)) return;
+            this._closeSettingsPop();
+        });
+        this._shadow.addEventListener('keydown', (e) => {
+            if (!this._settingsPopOpen || e.key !== 'Escape') return;
+            e.preventDefault();
+            this._closeSettingsPop();
+            this._el.btnSettings?.focus();
+        });
+
         this._updatePinButton();
 
         // Dock picker: move the HUD to any screen edge.
@@ -4054,6 +4140,127 @@ export class RDPClient {
         this._el.btnDock?.setAttribute('aria-expanded', 'true');
         this._showChrome(false);
         requestAnimationFrame(() => pop.querySelector('.rdp-dock-item')?.focus());
+    }
+
+    // ---------------------------------------------------------- Settings
+
+    _loadSettings() {
+        let stored = {};
+        try { stored = JSON.parse(localStorage.getItem(RDP_SETTINGS_KEY) || '{}') || {}; } catch {}
+        this._settings = {};
+        for (const def of RDP_SETTINGS_SCHEMA) {
+            const v = Object.prototype.hasOwnProperty.call(stored, def.key) ? stored[def.key] : def.default;
+            this._settings[def.key] = v;
+            try { def.apply?.(this, v); } catch {}
+        }
+    }
+
+    /** @public Read a setting value. */
+    getSetting(key) { return this._settings?.[key]; }
+
+    /** @public Update and persist a setting. */
+    setSetting(key, value) {
+        const def = RDP_SETTINGS_SCHEMA.find(d => d.key === key);
+        if (!def) return;
+        this._settings[key] = value;
+        try { localStorage.setItem(RDP_SETTINGS_KEY, JSON.stringify(this._settings)); } catch {}
+        try { def.apply?.(this, value); } catch {}
+        if (def.reconnect && this._isConnected) {
+            this._toast('Applies on next connection');
+        }
+        try { this._emit('setting', { key, value }); } catch {}
+    }
+
+    _toggleSettingsPop() {
+        if (this._settingsPopOpen) this._closeSettingsPop();
+        else this._openSettingsPop();
+    }
+
+    _openSettingsPop() {
+        const pop = this._el?.settingsPop;
+        if (!pop) return;
+        if (this._dockPopOpen) this._closeDockPop();
+        this._renderSettingsPop();
+        pop.classList.add('open');
+        this._settingsPopOpen = true;
+        this._el.btnSettings?.setAttribute('aria-expanded', 'true');
+        this._showChrome(false);
+        requestAnimationFrame(() => pop.querySelector('input, select')?.focus());
+    }
+
+    _closeSettingsPop() {
+        const pop = this._el?.settingsPop;
+        if (!pop) return;
+        pop.classList.remove('open');
+        this._settingsPopOpen = false;
+        this._el.btnSettings?.setAttribute('aria-expanded', 'false');
+        this._scheduleChromeHide();
+    }
+
+    _renderSettingsPop() {
+        const pop = this._el?.settingsPop;
+        if (!pop) return;
+        pop.replaceChildren();
+        const title = document.createElement('div');
+        title.className = 'rdp-settings-title';
+        title.textContent = 'Settings';
+        pop.appendChild(title);
+
+        for (const def of RDP_SETTINGS_SCHEMA) {
+            const id = `rdp-setting-${def.key}`;
+            const row = document.createElement('label');
+            row.className = 'rdp-settings-row';
+            row.htmlFor = id;
+
+            const text = document.createElement('span');
+            text.className = 'rdp-settings-label';
+            const name = document.createElement('span');
+            name.textContent = def.label + (def.reconnect ? ' *' : '');
+            text.appendChild(name);
+            if (def.hint) {
+                const hint = document.createElement('span');
+                hint.className = 'rdp-settings-hint';
+                hint.textContent = def.hint;
+                text.appendChild(hint);
+            }
+            row.appendChild(text);
+
+            let input;
+            const value = this._settings[def.key];
+            if (def.type === 'toggle') {
+                input = document.createElement('input');
+                input.type = 'checkbox';
+                input.checked = !!value;
+                input.addEventListener('change', () => this.setSetting(def.key, input.checked));
+            } else if (def.type === 'select') {
+                input = document.createElement('select');
+                for (const [v, label] of def.options) {
+                    const opt = document.createElement('option');
+                    opt.value = String(v);
+                    opt.textContent = label;
+                    if (String(v) === String(value)) opt.selected = true;
+                    input.appendChild(opt);
+                }
+                input.addEventListener('change', () => {
+                    const raw = input.value;
+                    const match = def.options.find(([v]) => String(v) === raw);
+                    this.setSetting(def.key, match ? match[0] : raw);
+                });
+            }
+            if (input) {
+                input.id = id;
+                input.addEventListener('click', e => e.stopPropagation());
+                row.appendChild(input);
+            }
+            pop.appendChild(row);
+        }
+
+        if (RDP_SETTINGS_SCHEMA.some(d => d.reconnect)) {
+            const note = document.createElement('div');
+            note.className = 'rdp-settings-note';
+            note.textContent = '* applies on next connection';
+            pop.appendChild(note);
+        }
     }
 
     _closeDockPop() {
@@ -4224,6 +4431,7 @@ export class RDPClient {
         if (this._isModalOpen?.()) return false;
         if (this._overflowMenuOpen) return false;
         if (this._dockPopOpen) return false;
+        if (this._settingsPopOpen) return false;
         if (this._el.routePop?.classList.contains('open')) return false;
         if (this._keyboardVisible) return false;
         return true;
@@ -5125,6 +5333,20 @@ export class RDPClient {
                 + `<span class="rdp-route-name">${r.name}</span>`
                 + `<span class="rdp-route-meta">${meta}${cur}</span>`
                 + `${sel ? '<span class="rdp-route-check">●</span>' : ''}</button>`;
+        }
+        const si = this._sessionInfo;
+        if (si && this._isConnected) {
+            const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+            const codec = si.gfx ? (si.codec || 'GFX') : 'detecting…';
+            const codecMeta = si.transcoded ? `${codec} → H.264 (transcoded)` : codec;
+            const res = si.width && si.height ? `${si.width}×${si.height}` : '—';
+            const up = this._connectedAt ? Math.floor((Date.now() - this._connectedAt) / 1000) : 0;
+            const upTxt = up >= 3600 ? `${Math.floor(up / 3600)}h${Math.floor(up % 3600 / 60)}m`
+                : up >= 60 ? `${Math.floor(up / 60)}m${up % 60}s` : `${up}s`;
+            html += `<div class="rdp-route-head">Session</div>`
+                + `<div class="rdp-route-item rdp-route-info"><span class="rdp-route-name">Codec</span><span class="rdp-route-meta">${esc(codecMeta)}</span></div>`
+                + `<div class="rdp-route-item rdp-route-info"><span class="rdp-route-name">Size</span><span class="rdp-route-meta">${esc(res)}</span></div>`
+                + `<div class="rdp-route-item rdp-route-info"><span class="rdp-route-name">Uptime</span><span class="rdp-route-meta">${esc(upTxt)}</span></div>`;
         }
         pop.innerHTML = html;
         pop.querySelectorAll('[data-route]').forEach((btn) => {
@@ -6084,6 +6306,10 @@ export class RDPClient {
                 case 'keyboardIndicators':
                     this._handleRemoteKeyboardIndicators(msg);
                     break;
+                case 'sessionInfo':
+                    this._sessionInfo = { ...(this._sessionInfo || {}), ...msg };
+                    if (this._el?.routePop?.classList.contains('open')) this._renderRoutePop();
+                    break;
                 case 'rtc-answer':
                 case 'rtc-ice':
                 case 'rtc-active':
@@ -6123,6 +6349,7 @@ export class RDPClient {
     _handleConnected(msg) {
         this._isConnected = true;
         this._connectedAt = Date.now();
+        this._sessionInfo = { width: msg.width, height: msg.height, codec: null, gfx: false };
         this._lastFrameGapAt = 0;
         this._frameGapCount = 0;
         this._lastRefreshAt = 0;
