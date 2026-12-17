@@ -32,6 +32,7 @@ import { resolveTheme, themeToCssVars, sanitizeTheme, fontsToCss, themes } from 
 import { Magic, matchMagic, parsePointerPosition, parsePointerSystem, parsePointerSet } from './wire-format.js';
 import { RDPSecurityPolicy } from './rdp-security.js';
 import { WsTransport, RtcMediaTransport, getTransportModeFromQuery, getStunUrlsFromQuery, getTurnFromQuery, expandStunServers, expandIceServers, fetchIceServers } from './rdp-transport.js';
+import { SessionStats, formatFps, formatBitrate, formatByteRate, formatBytes } from './rdp-stats.js';
 
 // ============================================================
 // BASE URL - Compute the directory containing this script for dynamic resource loading
@@ -971,6 +972,10 @@ input:focus-visible,
     letter-spacing: 0.01em;
     color: var(--rdp-text-muted);
 }
+.rdp-fps .rdp-metric-value { min-width: 2.5ch; text-align: right; }
+.rdp-bitrate .rdp-metric-value { min-width: 9ch; text-align: right; }
+.rdp-net .rdp-metric-value { min-width: 19ch; text-align: right; }
+.rdp-container.rdp-stats-off .rdp-stat { display: none; }
 
 /* Transport badge doubles as the route picker trigger */
 .rdp-transport {
@@ -1574,6 +1579,18 @@ const TEMPLATE = `
                 <svg class="rdp-metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4"/><path d="m6 10 6-6 6 6"/></svg>
                 <span class="rdp-metric-value">--</span>
             </span>
+            <span class="rdp-metric rdp-stat rdp-fps" title="Frame rate" aria-label="Frame rate">
+              <svg class="rdp-metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 5v14M17 5v14"/></svg>
+              <span class="rdp-metric-value">--</span>
+            </span>
+            <span class="rdp-metric rdp-stat rdp-bitrate" title="Video bitrate" aria-label="Video bitrate">
+              <svg class="rdp-metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+              <span class="rdp-metric-value">--</span>
+            </span>
+            <span class="rdp-metric rdp-stat rdp-net" title="Network throughput" aria-label="Network throughput">
+              <svg class="rdp-metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4v14M4 14l4 4 4-4"/><path d="M16 20V6M12 10l4-4 4 4"/></svg>
+              <span class="rdp-metric-value">--</span>
+            </span>
             <span class="rdp-transport rdp-transport-ws" title="Media over WebSocket relay" role="button" tabindex="0" aria-haspopup="true" aria-expanded="false"><span class="rdp-transport-dot"></span><span class="rdp-transport-text">RELAY</span></span>
         </div>
 
@@ -1785,6 +1802,7 @@ export class RDPClient {
      * @param {string} [options.wsUrl='ws://localhost:8765'] - WebSocket server URL
      * @param {boolean} [options.showTopBar=true] - Show top toolbar
      * @param {boolean} [options.showBottomBar=true] - Show bottom status bar
+     * @param {boolean} [options.showStats=true] - Show live FPS, video bitrate and network throughput in the bottom bar
      * @param {number} [options.reconnectDelay=10000] - Reconnection delay in ms
      * @param {number} [options.reconnectMaxAttempts=3] - Max auto reconnect attempts
      * @param {boolean} [options.autoReconnect=false] - Auto reconnect on disconnect
@@ -1817,6 +1835,7 @@ export class RDPClient {
             wsUrl: getDefaultWsUrl(),
             showTopBar: true,
             showBottomBar: true,
+            showStats: true, // Show live FPS / bitrate / throughput in the bottom bar
             mouseThrottleMs: 16,
             resizeDebounceMs: 250,   // Short debounce: window drags settle quickly; fullscreen sends almost immediately
             maxPixelRatio: 2,   // Cap on devicePixelRatio used for 1:1 physical-pixel resolution (keeps 4K/retina frames sane)
@@ -1916,6 +1935,7 @@ export class RDPClient {
         if (!this.options.showBottomBar) {
             this._shadow.querySelector('.rdp-bottombar').classList.add('hidden');
         }
+        if (this.options.showStats === false) this._shadow.querySelector('.rdp-container')?.classList.add('rdp-stats-off');
         // An entirely empty HUD (both rows hidden) should not float over the screen.
         if (!this.options.showTopBar && !this.options.showBottomBar) {
             this._shadow.querySelector('.rdp-hud').classList.add('hidden');
@@ -2093,6 +2113,9 @@ export class RDPClient {
         this._routeTimer = null;
         this._routeIntervalMs = this.options.routeIntervalMs || 30000;
         this._keepaliveMs = this.options.keepaliveMs || 20000;
+        this._stats = new SessionStats({ windowMs: 2000 });
+        this._statsTimer = null;
+        this._lastStats = null;
         this._lastAutoSwitchAt = 0;
         this._autoCooldownMs = this.options.autoCooldownMs || 15000;
         this._autoWarmupMs = this.options.autoWarmupMs || 8000;
@@ -2245,6 +2268,9 @@ export class RDPClient {
             inputPass: $('.rdp-input-pass'),
             inputRemember: $('.rdp-input-remember'),
             latency: $('.rdp-latency'),
+            fps: $('.rdp-fps'),
+            bitrate: $('.rdp-bitrate'),
+            net: $('.rdp-net'),
             transport: $('.rdp-transport'),
             transportText: $('.rdp-transport-text'),
             routePop: $('.rdp-route-pop'),
@@ -2728,6 +2754,7 @@ export class RDPClient {
                 break;
                 
                 case 'frameAck':
+                    this._stats.recordFrame();
                     // Send frame acknowledgment back to server (RTC control DC preferred)
                     if (msg.data) {
                         this._sendBinary(msg.data);
@@ -3694,7 +3721,9 @@ export class RDPClient {
 
     /**
      * Register an event handler
-     * @param {string} event - Event name ('connected', 'disconnected', 'error')
+     * @param {string} event - Event name ('connected', 'disconnected', 'error', 'latency', 'stats')
+     *                         'stats' payload is the snapshot object (fps, videoBitrateBps,
+     *                         rxBps, txBps, totals, sinceMs), emitted once per second while connected.
      * @param {Function} handler - Callback function
      */
     on(event, handler) {
@@ -3724,6 +3753,7 @@ export class RDPClient {
         this._manualDisconnect = true;
         this._destroyed = true;
         this._clearReconnectTimer();
+        this._stopStatsLoop(false);
         await this.disconnect();
         if (this._gfxWorker) {
             this._gfxWorker.terminate();
@@ -3935,7 +3965,7 @@ export class RDPClient {
      * aria-label so the information is still available on hover and to screen
      * readers.
      *
-     * @param {'latency'} key
+     * @param {'latency'|'fps'|'bitrate'|'net'} key
      * @param {string} value - Compact value, e.g. "1920×1080" or "42ms"
      * @param {string} [label] - Full description for title/aria-label
      */
@@ -3949,6 +3979,36 @@ export class RDPClient {
             el.setAttribute('aria-label', label);
         }
         el.dataset.value = value;
+    }
+
+    _startStatsLoop() {
+        this._stopStatsLoop(false);
+        this._stats.reset();
+        this._updateStatsMetrics();
+        this._statsTimer = setInterval(() => this._updateStatsMetrics(), 1000);
+    }
+
+    _stopStatsLoop(clear = true) {
+        if (this._statsTimer) {
+            clearInterval(this._statsTimer);
+            this._statsTimer = null;
+        }
+        if (!clear) return;
+        this._stats.reset();
+        this._lastStats = null;
+        this._setMetric('fps', '--', 'Frame rate');
+        this._setMetric('bitrate', '--', 'Video bitrate');
+        this._setMetric('net', '--', 'Network throughput');
+    }
+
+    _updateStatsMetrics() {
+        const s = this._stats.snapshot();
+        this._lastStats = s;
+        this._setMetric('fps', formatFps(s.fps), `Frame rate ${formatFps(s.fps)} fps`);
+        this._setMetric('bitrate', formatBitrate(s.videoBitrateBps), `Video bitrate ${formatBitrate(s.videoBitrateBps)}`);
+        this._setMetric('net', `↓${formatByteRate(s.rxBps)} ↑${formatByteRate(s.txBps)}`,
+            `Network: download ${formatByteRate(s.rxBps)}, upload ${formatByteRate(s.txBps)} (session total ↓${formatBytes(s.totalRxBytes)} ↑${formatBytes(s.totalTxBytes)})`);
+        try { this._emit('stats', { ...s }); } catch {}
     }
 
     _updateStatus(state, text) {
@@ -5143,7 +5203,10 @@ export class RDPClient {
     // --------------------------------------------------
 
     _sendMessage(msg) {
-        this._transport?.sendJson(msg);
+        if (!this._transport?.isOpen?.()) return;
+        const s = JSON.stringify(msg);
+        this._stats.recordTx(s.length);
+        this._transport.sendJson(msg);
     }
 
     _activeLink() {
@@ -5153,12 +5216,14 @@ export class RDPClient {
 
     _sendBinary(data) {
         if (!data) return false;
+        const len = data.byteLength ?? data.length ?? 0;
         const active = this._activeLink();
         if (active) {
-            if (active.sendControl(data)) return true;
+            if (active.sendControl(data)) { this._stats.recordTx(len); return true; }
         }
         if (this._transport?.isOpen()) {
             this._transport.sendBytes(data);
+            this._stats.recordTx(len);
             return true;
         }
         return false;
@@ -5183,6 +5248,14 @@ export class RDPClient {
             turnConfigured: this._iceServers.some((e) => String(e.urls || '').startsWith('turn')),
             webrtcSupported: typeof RTCPeerConnection !== 'undefined',
         };
+    }
+
+    /**
+     * Live session statistics (2 s sliding window).
+     * @returns {{connected:boolean,fps:number,videoBitrateBps:number,rxBps:number,txBps:number,totalFrames:number,totalVideoBytes:number,totalRxBytes:number,totalTxBytes:number,sinceMs:number}}
+     */
+    getStats() {
+        return { connected: !!this._isConnected, ...this._stats.snapshot() };
     }
 
     setRouteMode(mode) {
@@ -6226,6 +6299,10 @@ export class RDPClient {
     }
 
     _handleMessage(event) {
+        if (!event?._counted) {
+            const rxLen = event?.data instanceof ArrayBuffer ? event.data.byteLength : (typeof event?.data === 'string' ? event.data.length : 0);
+            if (rxLen) this._stats.recordRx(rxLen);
+        }
         if (event.data instanceof ArrayBuffer) {
             const bytes = new Uint8Array(event.data);
             
@@ -6263,7 +6340,13 @@ export class RDPClient {
                 }
                 return;
             }
-            
+
+            // Count bytes entering the graphics pipeline (excludes audio and
+            // pointer messages handled above). Counted once regardless of
+            // whether the worker, the pending queue or the main-thread fallback
+            // consumes the frame.
+            this._stats.recordVideoBytes(bytes.byteLength);
+
             // When using GFX worker, route ALL non-audio frames to worker
             // (canvas is transferred, so main thread cannot draw)
             if (this._gfxWorkerReady && this._sendToGfxWorker(event.data)) {
@@ -6417,6 +6500,7 @@ export class RDPClient {
         if (this._pingTimer) clearInterval(this._pingTimer);
         this._pingTimer = setInterval(() => this._sendPing(), this._pingIntervalMs);
         this._sendPing();
+        this._startStatsLoop();
         this._rtcFailCount = 0;
         this._rtcGiveUp = false;
         this._startRouteLoop();
@@ -6480,6 +6564,7 @@ export class RDPClient {
             clearInterval(this._pingTimer);
             this._pingTimer = null;
         }
+        this._stopStatsLoop();
         this._lastRequestedWidth = 0;
         this._lastRequestedHeight = 0;
         if (hadError) {

@@ -48,6 +48,7 @@ It is a works for me project, but looking forward to any contributors.
 - 📋 **Bidirectional clipboard** - Text sync between browser and remote session (Ctrl+V auto-syncs the local clipboard first, 📋 button pushes manually, remote copies auto-fill local clipboard; local clipboard access needs HTTPS or localhost)
 - 💾 **Remember connection** - Host, port, username and password saved to localStorage
 - 📊 Latency monitoring (ping/pong)
+- 📈 Live session stats in the HUD: frame rate (FPS), video bitrate and network throughput (download/upload), refreshed every second
 - 🩺 Health check endpoint (`/health`)
 - 🐳 Docker support with multi-stage builds
 - 👥 Multi-user support (isolated RDP sessions per WebSocket connection)
@@ -198,6 +199,7 @@ await client.connect({
 | `wsUrl` | string | same-origin `/ws/` | WebSocket server URL (defaults to same-origin `/ws/` proxied by nginx; `?wsUrl=/path` overrides for debug) |
 | `showTopBar` | boolean | `true` | Show/hide the top toolbar |
 | `showBottomBar` | boolean | `true` | Show/hide the bottom status bar |
+| `showStats` | boolean | `true` | Show live FPS / video bitrate / network throughput in the bottom bar |
 | `reconnectDelay` | number | `3000` | Reconnection delay in milliseconds |
 | `mouseThrottleMs` | number | `16` | Mouse move event throttle (~60fps) |
 | `resizeDebounceMs` | number | `2000` | Resize debounce delay |
@@ -622,6 +624,7 @@ document.body.style.background = themes.midnight.colors.background;
 | `getStatus()` | Returns `{ connected, resolution, muted }` |
 | `isConnected()` | Returns `true` if connected to RDP server |
 | `getLatency()` | Returns current latency in ms, or `null` if not measured |
+| `getStats()` | Returns live session statistics from a 2-second sliding window (see below) |
 | `getMuted()` | Returns current mute state (boolean) |
 | `setMuted(bool)` | Set audio mute state |
 | `getResolution()` | Returns `{ width, height }` or `null` if not connected |
@@ -632,6 +635,37 @@ document.body.style.background = themes.midnight.colors.background;
 | `on(event, handler)` | Register an event handler |
 | `off(event, handler)` | Remove an event handler |
 | `destroy()` | Clean up resources and remove from DOM. Returns a Promise. |
+
+#### getStats()
+
+Returns a snapshot of live session statistics computed over a **2-second sliding window** (internally split into 100 ms buckets). Rates are therefore smoothed over the last ~2 seconds rather than being instantaneous.
+
+```javascript
+{
+  connected: boolean,        // whether a session is currently connected
+  fps: number,               // frame rate, frames per second
+  videoBitrateBps: number,   // video bitrate, bits per second (bytes/s * 8)
+  rxBps: number,             // download rate, bytes per second
+  txBps: number,             // upload rate, bytes per second
+  totalFrames: number,       // frames composed since this connection started
+  totalVideoBytes: number,   // video bytes since this connection started
+  totalRxBytes: number,      // bytes received since this connection started
+  totalTxBytes: number,      // bytes sent since this connection started
+  sinceMs: number            // milliseconds the statistics have been running
+}
+```
+
+The `total*` counters are cumulative since the current connection began and are reset on each new connection; `sinceMs` is the elapsed time since that reset. All rate and total byte values are application-layer measurements.
+
+```javascript
+const s = client.getStats();
+console.log(`${s.fps.toFixed(1)} fps, ${(s.videoBitrateBps / 1e6).toFixed(2)} Mbit/s, ↓${s.rxBps} B/s ↑${s.txBps} B/s`);
+```
+
+**Metric definitions**
+- **FPS** counts frames actually composed in the browser — one frame per `EndFrame` from the GFX worker (`frameAck`). It is `0` when the remote image is static (no new frames are composed), even while connected.
+- **Video bitrate** counts only bytes entering the graphics pipeline (SURF / TILE / H.264 / WebP, etc.). It excludes audio, pointer and JSON/WebSocket control messages.
+- **Network throughput** (`rxBps` / `txBps`) counts all application-layer message bytes received and sent, across both the WebSocket and WebRTC links. It excludes transport overhead such as TCP, TLS, SCTP and DTLS headers.
 
 ### Keyboard & Mouse Input Methods
 
@@ -831,10 +865,18 @@ async function clickFileMenu(client) {
 | `'disconnected'` | - | Session ended |
 | `'resize'` | `{ width, height }` | Resolution changed |
 | `'latency'` | `{ latencyMs }` | Latency measurement updated (every 5 seconds) |
+| `'stats'` | `{ fps, videoBitrateBps, rxBps, txBps, totalFrames, totalVideoBytes, totalRxBytes, totalTxBytes, sinceMs }` | Live session stats, emitted once per second while connected; same payload as `getStats()` except it has no `connected` field (see getStats() for units and definitions) |
 | `'error'` | `{ message }` | Error occurred |
 | `'mute'` | `{ muted }` | Audio mute state changed |
 | `'keyboardShow'` | - | Virtual keyboard was shown |
 | `'keyboardHide'` | - | Virtual keyboard was hidden |
+
+```javascript
+// Emitted once per second while connected; payload matches getStats() but has no `connected` field
+client.on('stats', s => {
+  console.log(`${s.fps} fps, ${s.videoBitrateBps} bit/s, ↓${s.rxBps} B/s ↑${s.txBps} B/s`);
+});
+```
 
 ### Virtual Keyboard
 
@@ -1121,6 +1163,7 @@ const client = new RDPClient(container, {
     // wsUrl defaults to same-origin `/ws/`; override only for custom setups
     mouseThrottleMs: 16,                // Mouse event throttling (~60fps)
     resizeDebounceMs: 2000,             // Resize debounce delay
+    showStats: true,                    // Show live FPS / bitrate / throughput in the bottom bar
 });
 ```
 
