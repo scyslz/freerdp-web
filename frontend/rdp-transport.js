@@ -55,7 +55,7 @@ export function expandIceServers(opts = {}) {
     return servers;
 }
 
-export async function fetchIceServers(url = '/ice-servers', timeoutMs = 4000) {
+export async function fetchIceServers(url = 'ice-servers', timeoutMs = 4000) {
     try {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), timeoutMs);

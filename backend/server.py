@@ -183,6 +183,7 @@ INFO_PAGE_HTML = """<!DOCTYPE html>
     <h2>Endpoints</h2>
     <ul>
         <li><code>GET /health</code> - Health check (returns 200 OK)</li>
+        <li><code>GET /sessions</code> - Per-session live load (CPU share, transcoder share, egress Mbps, fps)</li>
         <li><code>WebSocket /</code> - RDP streaming connection</li>
     </ul>
 </body>
@@ -221,6 +222,26 @@ def process_request(connection, request):
     if request.path == '/ice-servers' or request.path == '/ice-servers/':
         headers = Headers([("Content-Type", "application/json")])
         body = json.dumps({"iceServers": get_ice_servers()}).encode('utf-8')
+        return Response(HTTPStatus.OK.value, "OK", headers, body)
+
+    # Per-session live load: one entry per active RDP session with its own
+    # CPU share (native poll/decode + wire encode), transcoder share, egress
+    # bandwidth and fps, all measured as 1-second deltas inside that session.
+    if request.path == '/sessions' or request.path == '/sessions/':
+        headers = Headers([("Content-Type", "application/json")])
+        items = []
+        for ws, bridge in list(sessions.items()):
+            try:
+                st = bridge.get_load_stats()
+            except Exception:
+                continue
+            st['client'] = str(getattr(ws, 'remote_address', '') or '')
+            items.append(st)
+        items.sort(key=lambda s: s.get('sessionId', 0))
+        body = json.dumps({
+            "active_sessions": len(sessions),
+            "sessions": items,
+        }).encode('utf-8')
         return Response(HTTPStatus.OK.value, "OK", headers, body)
 
     # Recent disconnect diagnostics (ring buffer, no auth - same trust as /health)

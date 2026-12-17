@@ -600,6 +600,20 @@ uint32_t rdp_get_session_id(RdpSession* session);
 void rdp_get_diagnostics(RdpSession* session, uint32_t* frames, uint32_t* last_frame_ms,
                          uint32_t* events_dropped, int* queue_depth);
 
+/**
+ * Snapshot this session's AVC444 -> AVC420 FFmpeg transcoder workload.
+ *
+ * @param session   Session handle
+ * @param busy_us   Output: cumulative wall time spent transcoding (microseconds)
+ * @param frames    Output: number of transcoded frames
+ * @param active    Output: 1 while a transcoder is bound to a surface, else 0
+ * @param last_ms   Output: duration of the most recent transcoded frame (ms)
+ *
+ * All outputs are optional and may be NULL.
+ */
+void rdp_get_transcoder_stats(RdpSession* session, uint64_t* busy_us, uint64_t* frames,
+                              int* active, uint32_t* last_ms);
+
 #ifdef __cplusplus
 }
 #endif

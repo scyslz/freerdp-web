@@ -48,8 +48,8 @@ It is a works for me project, but looking forward to any contributors.
 - 📋 **Bidirectional clipboard** - Text sync between browser and remote session (Ctrl+V auto-syncs the local clipboard first, 📋 button pushes manually, remote copies auto-fill local clipboard; local clipboard access needs HTTPS or localhost)
 - 💾 **Remember connection** - Host, port, username and password saved to localStorage
 - 📊 Latency monitoring (ping/pong)
-- 📈 Live session stats in the HUD: frame rate (FPS), video bitrate and network throughput (download/upload), refreshed every second
-- 🩺 Health check endpoint (`/health`)
+- 📈 Live session stats in the HUD: frame rate (FPS), video bitrate and session load, refreshed every second
+- 🩺 Health check endpoint (`/health`); per-session live load at `/sessions` (CPU share, transcoder share, egress Mbps, fps)
 - 🐳 Docker support with multi-stage builds
 - 👥 Multi-user support (isolated RDP sessions per WebSocket connection)
 
@@ -177,7 +177,7 @@ const client = new RDPClient(document.getElementById('container'), {
   showTopBar: true,    // Show/hide the connection toolbar
   showBottomBar: true  // Show/hide the status bar
 });
-// WebSocket defaults to same-origin `/ws/` (nginx proxies to backend).
+// WebSocket defaults to page-relative `ws/` (nginx proxies to backend).
 // Debug override: `?wsUrl=/custom-path` or pass `wsUrl` explicitly.
 ```
 
@@ -196,13 +196,14 @@ await client.connect({
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `wsUrl` | string | same-origin `/ws/` | WebSocket server URL (defaults to same-origin `/ws/` proxied by nginx; `?wsUrl=/path` overrides for debug) |
+| `wsUrl` | string | page-relative `ws/` | WebSocket server URL (defaults to `ws/` next to the page, proxied by nginx; works under a sub-path; `?wsUrl=/path` overrides for debug) |
 | `showTopBar` | boolean | `true` | Show/hide the top toolbar |
 | `showBottomBar` | boolean | `true` | Show/hide the bottom status bar |
-| `showStats` | boolean | `true` | Show live FPS / video bitrate / network throughput in the bottom bar |
+| `showStats` | boolean | `true` | Show live FPS, video bitrate and session load in the bottom bar |
+| `localIme` | boolean | `true` | Prefer the local browser/OS IME (committed text is sent as Unicode). Set to `false` to send raw scancodes so the remote IME composes (e.g. pinyin on the remote host) |
 | `reconnectDelay` | number | `3000` | Reconnection delay in milliseconds |
 | `mouseThrottleMs` | number | `16` | Mouse move event throttle (~60fps) |
-| `resizeDebounceMs` | number | `2000` | Resize debounce delay |
+| `resizeDebounceMs` | number | `120` | Resize debounce delay; only the final window size within the debounce is sent (fullscreen uses ~60 ms) |
 | `keepConnectionModalOpen` | boolean | `false` | Keep connection modal open when not connected |
 | `loadingSpinnerOpensModal` | boolean | `true` | Clicking on the loading area opens the connection modal |
 | `minWidth` | number | `0` | Minimum canvas width in pixels (0 = no minimum, scrollbar appears if container is smaller) |
@@ -211,6 +212,14 @@ await client.connect({
 | `securityPolicy` | object | `null` | Security policy for connection restrictions (see Security Policy section) |
 | `visibleTopBarButtons` | object | `{ connect: true, disconnect: true, screenshot: true, fullscreen: true }` | Control visibility of top bar buttons |
 | `additionalTopBarButtons` | array | `[]` | Custom buttons (max 4) added before built-in controls |
+
+The gear button in the HUD opens **Settings** (persisted to `localStorage` under `rdp-client:settings`, also readable/writable through `getSetting(key)` / `setSetting(key, value)`):
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `avc444` | boolean | `false` | AVC444 (4:4:4 color); applies on next connection |
+| `chromeHideDelayMs` | number | `2000` | Auto-hide the HUD after this many ms of idle time |
+| `localIme` | boolean | `true` | Prefer the local browser/OS IME (committed text sent as Unicode). Off = send raw scancodes so the remote IME composes (e.g. remote pinyin) |
 
 #### visibleTopBarButtons Options
 
@@ -665,7 +674,9 @@ console.log(`${s.fps.toFixed(1)} fps, ${(s.videoBitrateBps / 1e6).toFixed(2)} Mb
 **Metric definitions**
 - **FPS** counts frames actually composed in the browser — one frame per `EndFrame` from the GFX worker (`frameAck`). It is `0` when the remote image is static (no new frames are composed), even while connected.
 - **Video bitrate** counts only bytes entering the graphics pipeline (SURF / TILE / H.264 / WebP, etc.). It excludes audio, pointer and JSON/WebSocket control messages.
-- **Network throughput** (`rxBps` / `txBps`) counts all application-layer message bytes received and sent, across both the WebSocket and WebRTC links. It excludes transport overhead such as TCP, TLS, SCTP and DTLS headers.
+- **Session load** (HUD, `sessionInfo.load` / `sessionInfo.transcoder`) is this session's real server-side cost over the last second: `cpuPct` is the share of one CPU core used by the session's RDP core (`nativeCpuPct` FreeRDP poll + decode callbacks including the AVC444 transcoder, plus `encodeCpuPct` building wire-format messages), `transcodePct` is the FFmpeg AVC444 → AVC420 share alone (0 in passthrough), `txMbps` is media/control egress to this client and `fps` is GFX frames completed. Wait time is excluded so an idle session reads near zero. The session panel (route popup) lists `Load` and `FFmpeg` separately.
+- **Network throughput** (`rxBps` / `txBps`) counts all application-layer message bytes received and sent, across both the WebSocket and WebRTC links. Bytes are counted as UTF-8 bytes (not UTF-16 code units), and transport overhead such as TCP, TLS, SCTP and DTLS headers is excluded.
+- **HUD units** are fixed: bitrate switches between `bps`, `Kbps`, `Mbps` and `Gbps`, FPS is shown with an `fps` suffix, and each metric reserves a fixed value width so the bottom bar does not shift as numbers change. Network throughput (`rxBps` / `txBps` and the byte totals) is not shown in the bottom bar, but remains available through `getStats()` and the `stats` event, and is included in the bitrate metric's tooltip.
 
 ### Keyboard & Mouse Input Methods
 
@@ -1160,10 +1171,11 @@ docker run -d -p 8765:8765 my-rdp-backend
 
 ```javascript
 const client = new RDPClient(container, {
-    // wsUrl defaults to same-origin `/ws/`; override only for custom setups
+    // wsUrl defaults to page-relative `ws/`; override only for custom setups
     mouseThrottleMs: 16,                // Mouse event throttling (~60fps)
-    resizeDebounceMs: 2000,             // Resize debounce delay
-    showStats: true,                    // Show live FPS / bitrate / throughput in the bottom bar
+    resizeDebounceMs: 120,              // Resize debounce delay (last size wins)
+    showStats: true,                    // Show live FPS / bitrate in the bottom bar
+    localIme: true,                     // Prefer the local browser/OS IME; false = remote IME (raw scancodes)
 });
 ```
 
@@ -1404,6 +1416,30 @@ The backend exposes `/health` endpoint. Test with:
 ```bash
 curl http://localhost:8765/health
 ```
+
+### Per-session load
+Each RDP session measures its own cost once per second and exposes it at `GET /sessions` (proxied on the frontend too):
+```bash
+curl http://localhost:8765/sessions
+```
+```json
+{
+  "active_sessions": 1,
+  "sessions": [{
+    "sessionId": 3, "host": "192.168.100.208", "port": 3389, "mediaPath": "ws",
+    "cpuPct": 6.5, "nativeCpuPct": 3.1, "encodeCpuPct": 3.4,
+    "transcodePct": 0.0, "txBps": 37889.8, "txMbps": 0.3, "fps": 2.0,
+    "uptimeS": 12.0, "updatedAt": 1797491134.9, "client": "('172.22.0.3', 52432)"
+  }]
+}
+```
+- `cpuPct` — share of one CPU core spent by this session: `nativeCpuPct` (FreeRDP poll + decode callbacks, including the AVC444 transcoder) plus `encodeCpuPct` (building the wire-format messages). Wait time is excluded, so idle sessions read near zero.
+- `transcodePct` — share of one core spent in the AVC444 → AVC420 FFmpeg transcode alone (0 when passthrough).
+- `txBps` / `txMbps` — bytes per second and megabits per second of media/control data sent to this session's client.
+- `fps` — GFX frames completed for this session in the last second.
+- `sessionInfo.load` pushed every second: `{ cpuPct, nativeCpuPct, encodeCpuPct, transcodePct, txBps, txMbps, fps, uptimeS }` — the same numbers as `/sessions` for this session. The HUD's load metric shows `cpuPct` (with the breakdown in its tooltip); `sessionInfo.transcoder` still carries `{ active, loadPct, lastMs, fps, supported }` for the FFmpeg row.
+
+`cpuPct` covers the session's RDP core only; audio encode, the asyncio event-loop overhead and the browser side are not included.
 
 ## Architecture Diagram
 

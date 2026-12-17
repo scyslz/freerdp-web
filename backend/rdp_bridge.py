@@ -15,9 +15,10 @@ import logging
 import os
 import queue
 import struct
+import time
 from ctypes import (
     POINTER, Structure, c_bool, c_char_p, c_int, c_int32, c_uint8,
-    c_uint16, c_uint32, c_void_p
+    c_uint16, c_uint32, c_uint64, c_void_p
 )
 from dataclasses import dataclass
 from pathlib import Path
@@ -449,6 +450,13 @@ class NativeLibrary:
         lib.rdp_get_diagnostics.argtypes = [c_void_p, POINTER(c_uint32), POINTER(c_uint32),
                                              POINTER(c_uint32), POINTER(c_int)]
         lib.rdp_get_diagnostics.restype = None
+        # Transcoder workload (optional: older native builds lack it)
+        if hasattr(lib, 'rdp_get_transcoder_stats'):
+            lib.rdp_get_transcoder_stats.argtypes = [
+                c_void_p, POINTER(c_uint64), POINTER(c_uint64),
+                POINTER(c_int), POINTER(c_uint32)
+            ]
+            lib.rdp_get_transcoder_stats.restype = None
         
         # Session registry functions
         # rdp_set_max_sessions
@@ -540,6 +548,14 @@ class RDPBridge:
         self._frame_task: Optional[asyncio.Task] = None
         self._audio_task: Optional[asyncio.Task] = None
         self._frame_count = 0
+        # Per-session load accounting (CPU seconds of one core, bytes, frames).
+        # _cpu_native_s counts the native poll/decode/transcode thread time,
+        # _cpu_encode_s the wire-format encoding time on the event loop.
+        self._cpu_native_s = 0.0
+        self._cpu_encode_s = 0.0
+        self._tx_bytes = 0
+        self._end_frames = 0
+        self._load_stats = {}
         # Optional callback(kind, detail) for disconnect diagnostics (set by server).
         self.disconnect_callback = None
         
@@ -779,6 +795,32 @@ class RDPBridge:
         except Exception as e:
             logger.error(f"Clipboard send error: {e}")
             return False
+
+    def _session_id_safe(self) -> int:
+        """Native session id for load reporting (0 if not available)."""
+        try:
+            if self._session and self._lib:
+                return int(self._lib.rdp_get_session_id(self._session))
+        except Exception:
+            pass
+        return 0
+
+    def max_cpu_pct(self) -> float:
+        """CPU share of this session's RDP core (native poll/decode + encode)."""
+        return self._load_stats.get('cpuPct', 0.0)
+
+    def get_load_stats(self) -> dict:
+        """Last per-second load sample for this session (server-side view)."""
+        if self._load_stats:
+            return dict(self._load_stats)
+        return {
+            'sessionId': self._session_id_safe(),
+            'host': self.config.host,
+            'port': self.config.port,
+            'cpuPct': 0.0, 'nativeCpuPct': 0.0, 'encodeCpuPct': 0.0,
+            'transcodePct': 0.0, 'txBps': 0.0, 'txMbps': 0.0,
+            'fps': 0.0, 'uptimeS': 0.0, 'updatedAt': 0.0,
+        }
 
     def _log_context(self) -> str:
         """Short session/host tag for diagnostic logs."""
@@ -1108,7 +1150,12 @@ class RDPBridge:
                                 complete(ok)
             except Exception as e:
                 logger.error(f"Queued native command error: {e}")
-        return self._lib.rdp_poll(self._session, timeout_ms)
+        t_cpu0 = time.thread_time()
+        result = self._lib.rdp_poll(self._session, timeout_ms)
+        # Only the CPU time actually spent inside FreeRDP (poll + decode +
+        # transcode callbacks) is attributed; the wait timeout is excluded.
+        self._cpu_native_s += max(time.thread_time() - t_cpu0, 0.0)
+        return result
 
     async def _stream_frames(self):
         """Stream frames from native library - GFX event streaming with wire format"""
@@ -1121,6 +1168,24 @@ class RDPBridge:
         # Track current frame ID for wire format tile messages
         current_frame_id = 0
         disconnect_reason = None
+
+        # Per-second load accounting (works even when the transcoder is off).
+        tc_prev_busy_us = 0
+        tc_prev_time = time.monotonic()
+        tc_last_emit = tc_prev_time
+        tc_prev_frames = 0
+        tc_load_pct = 0.0
+        tc_last_ms = 0
+        tc_active = False
+        tc_fps = 0.0
+        tc_supported = hasattr(self._lib, 'rdp_get_transcoder_stats') if self._lib else False
+        # Session-wide load counters (deltas measured over the same 1s ticks).
+        st_prev_time = tc_prev_time
+        st_prev_native_s = self._cpu_native_s
+        st_prev_encode_s = self._cpu_encode_s
+        st_prev_tx = self._tx_bytes
+        st_prev_frames = self._frame_count
+        st_started = tc_prev_time
         
         while self.running:
             try:
@@ -1190,6 +1255,7 @@ class RDPBridge:
                         break
                     
                     # Send event (all types including VIDEO_FRAME are handled by _build_gfx_event_message)
+                    t_enc0 = time.thread_time()
                     msg = self._build_gfx_event_message(gfx_event)
                     if msg:
                         if gfx_event.type == RDP_GFX_EVENT_CLIPBOARD_TEXT:
@@ -1197,6 +1263,8 @@ class RDPBridge:
                         else:
                             await self.sender.send_bytes(msg)
                         events_sent += 1
+                        self._tx_bytes += len(msg)
+                    self._cpu_encode_s += max(time.thread_time() - t_enc0, 0.0)
                     
                     # Track frame boundaries
                     if gfx_event.type == RDP_GFX_EVENT_START_FRAME:
@@ -1205,6 +1273,8 @@ class RDPBridge:
                         # Mark frame as completed - stop processing until next poll
                         # This ensures we don't send StartFrame(N+1) before all data is ready
                         frame_completed = True
+                        self._frame_count += 1
+                        self._end_frames += 1
                         # Frame boundary: safe point to switch transports.
                         # Both sides see identical streams, no RSGR needed.
                         if self._pending_sender is not None:
@@ -1215,6 +1285,74 @@ class RDPBridge:
                 # Note: H264/Progressive frames are now in GFX queue as VIDEO_FRAME events,
                 # so no separate H264 queue draining is needed.
                 
+                # Per-second load sample: transcode cost from native stats plus
+                # this session's own CPU time (native poll/decode + wire encode),
+                # egress bytes and frames. Everything is a delta over wall time.
+                if self._session:
+                    now_m = time.monotonic()
+                    if now_m - tc_last_emit >= 1.0:
+                        if tc_supported:
+                            try:
+                                busy_us = c_uint64(); tc_frames = c_uint64()
+                                active = c_int(); last_ms = c_uint32()
+                                self._lib.rdp_get_transcoder_stats(
+                                    self._session, ctypes.byref(busy_us),
+                                    ctypes.byref(tc_frames), ctypes.byref(active),
+                                    ctypes.byref(last_ms))
+                                dt = max(now_m - tc_prev_time, 1e-6)
+                                d_busy = max(int(busy_us.value) - tc_prev_busy_us, 0)
+                                tc_load_pct = round(min(100.0 * (d_busy / 1e6) / dt, 100.0), 1)
+                                tc_active = bool(active.value)
+                                tc_last_ms = int(last_ms.value)
+                                tc_fps = round((int(tc_frames.value) - tc_prev_frames) / dt, 1)
+                                tc_prev_busy_us = int(busy_us.value)
+                                tc_prev_frames = int(tc_frames.value)
+                                tc_prev_time = now_m
+                            except Exception:
+                                pass
+                        st_dt = max(now_m - st_prev_time, 1e-6)
+                        d_native = max(self._cpu_native_s - st_prev_native_s, 0.0)
+                        d_encode = max(self._cpu_encode_s - st_prev_encode_s, 0.0)
+                        d_tx = max(self._tx_bytes - st_prev_tx, 0)
+                        d_frames = max(self._frame_count - st_prev_frames, 0)
+                        self._load_stats = {
+                            'sessionId': self._session_id_safe(),
+                            'host': self.config.host,
+                            'port': self.config.port,
+                            'mediaPath': getattr(self.sender, 'name', 'ws') if self.sender else 'ws',
+                            'cpuPct': round(min(100.0 * (d_native + d_encode) / st_dt, 100.0), 1),
+                            'nativeCpuPct': round(min(100.0 * d_native / st_dt, 100.0), 1),
+                            'encodeCpuPct': round(min(100.0 * d_encode / st_dt, 100.0), 1),
+                            'transcodePct': tc_load_pct,
+                            'txBps': round(d_tx / st_dt, 1),
+                            'txMbps': round(8.0 * d_tx / st_dt / 1e6, 2),
+                            'fps': round(d_frames / st_dt, 1),
+                            'uptimeS': round(now_m - st_started, 1),
+                            'updatedAt': time.time(),
+                        }
+                        st_prev_time = now_m
+                        st_prev_native_s = self._cpu_native_s
+                        st_prev_encode_s = self._cpu_encode_s
+                        st_prev_tx = self._tx_bytes
+                        st_prev_frames = self._frame_count
+                        tc_last_emit = now_m
+                        if self.sender:
+                            try:
+                                await self.sender.send_text(json.dumps({
+                                    'type': 'sessionInfo',
+                                    'transcoder': {
+                                        'active': tc_active,
+                                        'loadPct': tc_load_pct,
+                                        'lastMs': tc_last_ms,
+                                        'fps': tc_fps,
+                                        'supported': tc_supported,
+                                    },
+                                    'load': {k: v for k, v in self._load_stats.items()
+                                             if k not in ('sessionId', 'host', 'port', 'updatedAt', 'mediaPath')},
+                                }))
+                            except Exception:
+                                pass
+
                 if events_sent > 0:
                     await asyncio.sleep(0)  # Yield after processing
                 

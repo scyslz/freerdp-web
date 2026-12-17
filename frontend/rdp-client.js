@@ -32,7 +32,7 @@ import { resolveTheme, themeToCssVars, sanitizeTheme, fontsToCss, themes } from 
 import { Magic, matchMagic, parsePointerPosition, parsePointerSystem, parsePointerSet } from './wire-format.js';
 import { RDPSecurityPolicy } from './rdp-security.js';
 import { WsTransport, RtcMediaTransport, getTransportModeFromQuery, getStunUrlsFromQuery, getTurnFromQuery, expandStunServers, expandIceServers, fetchIceServers } from './rdp-transport.js';
-import { SessionStats, formatFps, formatBitrate, formatByteRate, formatBytes } from './rdp-stats.js';
+import { SessionStats, formatFps, formatBitrate, formatByteRate, formatBytes, utf8ByteLength } from './rdp-stats.js';
 
 // ============================================================
 // BASE URL - Compute the directory containing this script for dynamic resource loading
@@ -58,6 +58,12 @@ const RDP_SETTINGS_SCHEMA = [
         label: 'Auto-hide controls after',
         options: [[1000, '1 s'], [2000, '2 s'], [5000, '5 s'], [10000, '10 s']],
         apply: (client, v) => { client.options.chromeHideDelayMs = Number(v); },
+    },
+    {
+        key: 'localIme', type: 'toggle', default: true,
+        label: 'Local IME input',
+        hint: 'On: compose with the browser/OS IME and send committed text as Unicode. Off: send raw scancodes so the remote IME composes.',
+        apply: (client, v) => { client.options.localIme = v !== false; client._applyImeMode?.(v); },
     },
 ];
 
@@ -331,14 +337,15 @@ input:focus-visible,
     gap: var(--rdp-space-1);
 }
 
-/* The info strip stacks on two lines in the rail: latency on top, the route
-   picker below. Two short rows read better than one cramped row in a column. */
+/* Vertical rail: one narrow info column. Metrics share the same left edge
+   (icon column), and the value boxes stay fixed-width so numbers changing
+   every second never resize the rail. */
 .rdp-container[data-hud-dock="left"] .rdp-bottombar,
 .rdp-container[data-hud-dock="right"] .rdp-bottombar {
     flex-direction: column;
     flex-wrap: nowrap;
-    align-items: center;
-    gap: var(--rdp-space-1);
+    align-items: stretch;
+    gap: 2px;
     padding: var(--rdp-space-2) var(--rdp-space-1);
     min-width: 0;
     border-top: 1px solid var(--rdp-hairline);
@@ -346,12 +353,29 @@ input:focus-visible,
 .rdp-container[data-hud-dock="left"] .rdp-bottombar { border-left: none; }
 .rdp-container[data-hud-dock="right"] .rdp-bottombar { border-right: none; }
 
-/* Keep the transport word horizontal - it gets its own row. */
+.rdp-container[data-hud-dock="left"] .rdp-metric,
+.rdp-container[data-hud-dock="right"] .rdp-metric {
+    /* Icon on the left edge, value right-aligned on the common right edge:
+       every row's value ends at the same place, so the rail reads as a table. */
+    justify-content: space-between;
+    gap: 3px;
+    padding: 0;
+}
+.rdp-container[data-hud-dock="left"] .rdp-metric-value,
+.rdp-container[data-hud-dock="right"] .rdp-metric-value {
+    /* Smaller type keeps the rail narrow; fixed ch widths still hold. */
+    font-size: 0.66rem;
+}
+
+/* Keep the transport word horizontal - it gets its own row, centered. */
 .rdp-container[data-hud-dock="left"] .rdp-transport,
 .rdp-container[data-hud-dock="right"] .rdp-transport {
     writing-mode: horizontal-tb;
-    padding: 2px var(--rdp-space-2);
-    font-size: 0.66rem;
+    justify-content: center;
+    align-self: stretch;
+    margin-top: 2px;
+    padding: 2px var(--rdp-space-1);
+    font-size: 0.62rem;
 }
 
 .rdp-container[data-hud-dock="left"] .rdp-transport-dot,
@@ -972,9 +996,12 @@ input:focus-visible,
     letter-spacing: 0.01em;
     color: var(--rdp-text-muted);
 }
-.rdp-fps .rdp-metric-value { min-width: 2.5ch; text-align: right; }
+/* Fixed-width value boxes: numbers changing every second must not resize the
+   HUD. Widths cover the longest string one metric can produce. */
+.rdp-latency .rdp-metric-value { min-width: 5ch; text-align: right; }
+.rdp-fps .rdp-metric-value { min-width: 7ch; text-align: right; }
 .rdp-bitrate .rdp-metric-value { min-width: 9ch; text-align: right; }
-.rdp-net .rdp-metric-value { min-width: 19ch; text-align: right; }
+.rdp-load .rdp-metric-value { min-width: 6ch; text-align: right; }
 .rdp-container.rdp-stats-off .rdp-stat { display: none; }
 
 /* Transport badge doubles as the route picker trigger */
@@ -1587,8 +1614,8 @@ const TEMPLATE = `
               <svg class="rdp-metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
               <span class="rdp-metric-value">--</span>
             </span>
-            <span class="rdp-metric rdp-stat rdp-net" title="Network throughput" aria-label="Network throughput">
-              <svg class="rdp-metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4v14M4 14l4 4 4-4"/><path d="M16 20V6M12 10l4-4 4 4"/></svg>
+            <span class="rdp-metric rdp-stat rdp-load" title="Session load" aria-label="Session load">
+              <svg class="rdp-metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/></svg>
               <span class="rdp-metric-value">--</span>
             </span>
             <span class="rdp-transport rdp-transport-ws" title="Media over WebSocket relay" role="button" tabindex="0" aria-haspopup="true" aria-expanded="false"><span class="rdp-transport-dot"></span><span class="rdp-transport-text">RELAY</span></span>
@@ -1781,8 +1808,11 @@ function getDefaultWsUrl() {
                 return `${proto}//${window.location.host}${queryUrl}`;
             }
             if (window.location?.host) {
+                // Resolve relative to the page so the client also works when
+                // hosted under a sub-path (e.g. /rdp/ -> /rdp/ws/).
                 const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-                return `${proto}//${window.location.host}/ws/`;
+                const wsPath = new URL('ws/', document.baseURI || window.location.href).pathname;
+                return `${proto}//${window.location.host}${wsPath}`;
             }
         }
     } catch {}
@@ -1802,9 +1832,12 @@ export class RDPClient {
      * @param {string} [options.wsUrl='ws://localhost:8765'] - WebSocket server URL
      * @param {boolean} [options.showTopBar=true] - Show top toolbar
      * @param {boolean} [options.showBottomBar=true] - Show bottom status bar
-     * @param {boolean} [options.showStats=true] - Show live FPS, video bitrate and network throughput in the bottom bar
+     * @param {boolean} [options.showStats=true] - Show live FPS and video bitrate in the bottom bar
+     * @param {boolean} [options.localIme=true] - Prefer the local browser/OS IME (committed text sent as Unicode); false sends raw scancodes so the remote IME composes
      * @param {number} [options.reconnectDelay=10000] - Reconnection delay in ms
      * @param {number} [options.reconnectMaxAttempts=3] - Max auto reconnect attempts
+     * @param {number} [options.resizeDebounceMs=120] - Resize debounce delay (window drags settle within ~120 ms)
+     * @param {number} [options.rtcTimeoutMs=12000] - RTC media switch timeout
      * @param {boolean} [options.autoReconnect=false] - Auto reconnect on disconnect
      * @param {boolean} [options.keepConnectionModalOpen=false] - Keep connection modal open when disconnected (cannot be closed)
      * @param {boolean} [options.autoHideChrome=true] - Fold the floating HUD away while a session is in use
@@ -1835,9 +1868,10 @@ export class RDPClient {
             wsUrl: getDefaultWsUrl(),
             showTopBar: true,
             showBottomBar: true,
-            showStats: true, // Show live FPS / bitrate / throughput in the bottom bar
+            showStats: true, // Show live FPS / bitrate in the bottom bar
+            localIme: true,  // Prefer the local (browser/OS) IME; false = remote IME gets raw scancodes
             mouseThrottleMs: 16,
-            resizeDebounceMs: 250,   // Short debounce: window drags settle quickly; fullscreen sends almost immediately
+            resizeDebounceMs: 120,   // Short debounce: last size wins within ~120 ms; fullscreen sends almost immediately
             maxPixelRatio: 2,   // Cap on devicePixelRatio used for 1:1 physical-pixel resolution (keeps 4K/retina frames sane)
             keepConnectionModalOpen: false,
             loadingSpinnerOpensModal: true,
@@ -2128,6 +2162,17 @@ export class RDPClient {
         this._resizeTimeout = null;
         this._lastRequestedWidth = 0;
         this._lastRequestedHeight = 0;
+        // Resize pacing: throttles in-flight requests while the first frames
+        // right after connect are still settling.
+        this._pendingResizeCheck = false;
+        this._pendingResizeTimer = null;
+        this._resizeInFlight = 0;
+        this._resizeInFlightTimer = null;
+        this._pendingResize = null;
+        this._resizeOverlayTimer = null;
+        this._firstFrameSeen = false;
+        this._rtcPendingAt = 0;
+        this._rtcPendingTimer = null;
         
         // Audio state - AudioWorklet low-latency system
         this._audioContext = null;
@@ -2270,7 +2315,7 @@ export class RDPClient {
             latency: $('.rdp-latency'),
             fps: $('.rdp-fps'),
             bitrate: $('.rdp-bitrate'),
-            net: $('.rdp-net'),
+            load: $('.rdp-load'),
             transport: $('.rdp-transport'),
             transportText: $('.rdp-transport-text'),
             routePop: $('.rdp-route-pop'),
@@ -2755,6 +2800,15 @@ export class RDPClient {
                 
                 case 'frameAck':
                     this._stats.recordFrame();
+                    if (!this._firstFrameSeen) {
+                        this._firstFrameSeen = true;
+                        if (this._pendingResizeCheck) {
+                            this._pendingResizeCheck = false;
+                            clearTimeout(this._pendingResizeTimer);
+                            this._pendingResizeTimer = null;
+                            this._handleResize();
+                        }
+                    }
                     // Send frame acknowledgment back to server (RTC control DC preferred)
                     if (msg.data) {
                         this._sendBinary(msg.data);
@@ -3008,7 +3062,10 @@ export class RDPClient {
         // so CJK / dead-key composition works, then forwards committed text as Unicode.
         if (this._el.ime) {
             this._el.ime.addEventListener('click', () => this._focusInput());
-            this._el.ime.addEventListener('compositionstart', () => { this._composing = true; });
+            this._el.ime.addEventListener('compositionstart', () => {
+                // Remote-IME mode: never route composition to the browser.
+                if (this._localImeEnabled()) this._composing = true;
+            });
             this._el.ime.addEventListener('compositionend', (e) => this._handleCompositionEnd(e));
             // Keep the field empty so it never accumulates text; physical keys are
             // forwarded via keydown/keyup and prevented from local echo.
@@ -3097,11 +3154,16 @@ export class RDPClient {
         // Virtual keyboard events
         this._setupVirtualKeyboard();
 
-        // Resize observer
+        // Resize observer: also catches DevTools docking/undocking and window
+        // drags. window 'resize' is a belt-and-braces fallback for browsers
+        // that batch ResizeObserver during continuous drags.
         if (typeof ResizeObserver !== 'undefined') {
             this._resizeObserver = new ResizeObserver(() => this._handleResize());
             this._resizeObserver.observe(this._el.screen);
         }
+        this._windowResizeHandler = () => this._handleResize();
+        window.addEventListener('resize', this._windowResizeHandler);
+        window.addEventListener('orientationchange', this._windowResizeHandler);
 
         // Browser zoom / DPR changes: a fluid layout keeps the screen element's
         // CSS size constant (so ResizeObserver never fires) while devicePixelRatio
@@ -3762,6 +3824,10 @@ export class RDPClient {
         if (this._resizeObserver) {
             this._resizeObserver.disconnect();
         }
+        if (this._windowResizeHandler) {
+            window.removeEventListener('resize', this._windowResizeHandler);
+            window.removeEventListener('orientationchange', this._windowResizeHandler);
+        }
         if (this._toolbarResizeObserver) {
             this._toolbarResizeObserver.disconnect();
         }
@@ -3965,7 +4031,7 @@ export class RDPClient {
      * aria-label so the information is still available on hover and to screen
      * readers.
      *
-     * @param {'latency'|'fps'|'bitrate'|'net'} key
+     * @param {'latency'|'fps'|'bitrate'|'load'} key
      * @param {string} value - Compact value, e.g. "1920×1080" or "42ms"
      * @param {string} [label] - Full description for title/aria-label
      */
@@ -3985,6 +4051,7 @@ export class RDPClient {
         this._stopStatsLoop(false);
         this._stats.reset();
         this._updateStatsMetrics();
+        this._updateLoadMetric();
         this._statsTimer = setInterval(() => this._updateStatsMetrics(), 1000);
     }
 
@@ -3998,16 +4065,37 @@ export class RDPClient {
         this._lastStats = null;
         this._setMetric('fps', '--', 'Frame rate');
         this._setMetric('bitrate', '--', 'Video bitrate');
-        this._setMetric('net', '--', 'Network throughput');
+        this._setMetric('load', '--', 'Session load');
+    }
+
+    /**
+     * Show this session's real server-side load in the HUD: CPU share of one
+     * core (native poll/decode + wire encode), split into RDP core and FFmpeg
+     * transcode. Payload comes from the backend's per-second `sessionInfo.load`
+     * (and `sessionInfo.transcoder` for the transcode share).
+     */
+    _updateLoadMetric() {
+        const ld = this._sessionInfo?.load;
+        if (!ld) return;
+        const pct = Math.max(0, Math.min(100, Number(ld.cpuPct) || 0));
+        const text = `${pct.toFixed(1)}%`;
+        this._setMetric('load', text,
+            `Session load ${pct.toFixed(1)}% of one core · native ${Number(ld.nativeCpuPct || 0).toFixed(1)}%`
+            + ` · encode ${Number(ld.encodeCpuPct || 0).toFixed(1)}%`
+            + ` · FFmpeg ${Number(ld.transcodePct || 0).toFixed(1)}%`
+            + ` · tx ${Number(ld.txMbps || 0).toFixed(2)} Mbps · ${Number(ld.fps || 0).toFixed(1)} fps`);
     }
 
     _updateStatsMetrics() {
         const s = this._stats.snapshot();
         this._lastStats = s;
-        this._setMetric('fps', formatFps(s.fps), `Frame rate ${formatFps(s.fps)} fps`);
-        this._setMetric('bitrate', formatBitrate(s.videoBitrateBps), `Video bitrate ${formatBitrate(s.videoBitrateBps)}`);
-        this._setMetric('net', `↓${formatByteRate(s.rxBps)} ↑${formatByteRate(s.txBps)}`,
-            `Network: download ${formatByteRate(s.rxBps)}, upload ${formatByteRate(s.txBps)} (session total ↓${formatBytes(s.totalRxBytes)} ↑${formatBytes(s.totalTxBytes)})`);
+        const fpsText = `${formatFps(s.fps)} fps`;
+        const bitrateText = formatBitrate(s.videoBitrateBps);
+        this._setMetric('fps', fpsText, `Frame rate ${fpsText}`);
+        // Network rates stay available via getStats() / the 'stats' event; the
+        // HUD only shows the video bitrate to keep the bottom bar compact.
+        this._setMetric('bitrate', bitrateText,
+            `Video bitrate ${bitrateText} · ↓${formatByteRate(s.rxBps)} ↑${formatByteRate(s.txBps)} (session total ↓${formatBytes(s.totalRxBytes)} ↑${formatBytes(s.totalTxBytes)})`);
         try { this._emit('stats', { ...s }); } catch {}
     }
 
@@ -5205,7 +5293,7 @@ export class RDPClient {
     _sendMessage(msg) {
         if (!this._transport?.isOpen?.()) return;
         const s = JSON.stringify(msg);
-        this._stats.recordTx(s.length);
+        this._stats.recordTx(utf8ByteLength(s));
         this._transport.sendJson(msg);
     }
 
@@ -5413,13 +5501,21 @@ export class RDPClient {
             const codec = si.gfx ? (si.codec || 'GFX') : 'detecting…';
             const codecMeta = si.transcoded ? `${codec} → H.264 (transcoded)` : codec;
             const res = si.width && si.height ? `${si.width}×${si.height}` : '—';
-            const up = this._connectedAt ? Math.floor((Date.now() - this._connectedAt) / 1000) : 0;
-            const upTxt = up >= 3600 ? `${Math.floor(up / 3600)}h${Math.floor(up % 3600 / 60)}m`
-                : up >= 60 ? `${Math.floor(up / 60)}m${up % 60}s` : `${up}s`;
             html += `<div class="rdp-route-head">Session</div>`
                 + `<div class="rdp-route-item rdp-route-info"><span class="rdp-route-name">Codec</span><span class="rdp-route-meta">${esc(codecMeta)}</span></div>`
-                + `<div class="rdp-route-item rdp-route-info"><span class="rdp-route-name">Size</span><span class="rdp-route-meta">${esc(res)}</span></div>`
-                + `<div class="rdp-route-item rdp-route-info"><span class="rdp-route-name">Uptime</span><span class="rdp-route-meta">${esc(upTxt)}</span></div>`;
+                + `<div class="rdp-route-item rdp-route-info"><span class="rdp-route-name">Size</span><span class="rdp-route-meta">${esc(res)}</span></div>`;
+            if (si.transcoder) {
+                const tc = si.transcoder;
+                const tcMeta = !tc.supported ? 'n/a'
+                    : !tc.active ? 'off'
+                    : `FFmpeg ${tc.loadPct.toFixed(1)}% · ${tc.lastMs}ms/frame · ${tc.fps.toFixed(1)} fps`;
+                html += `<div class="rdp-route-item rdp-route-info"><span class="rdp-route-name">FFmpeg</span><span class="rdp-route-meta">${esc(tcMeta)}</span></div>`;
+            }
+            if (si.load) {
+                const ld = si.load;
+                const loadMeta = `${Number(ld.cpuPct || 0).toFixed(1)}% · tx ${Number(ld.txMbps || 0).toFixed(2)} Mbps · ${Number(ld.fps || 0).toFixed(1)} fps`;
+                html += `<div class="rdp-route-item rdp-route-info"><span class="rdp-route-name">Load</span><span class="rdp-route-meta">${esc(loadMeta)}</span></div>`;
+            }
         }
         pop.innerHTML = html;
         pop.querySelectorAll('[data-route]').forEach((btn) => {
@@ -5648,7 +5744,7 @@ export class RDPClient {
             return;
         }
         this._iceServersReady = (async () => {
-            const remote = await fetchIceServers(this.options.iceServersUrl || '/ice-servers');
+            const remote = await fetchIceServers(this.options.iceServersUrl || 'ice-servers');
             if (remote && remote.length) {
                 const stuns = [];
                 const turns = [];
@@ -5999,6 +6095,7 @@ export class RDPClient {
         if (this._standbyRtc === rtc) this._standbyRtc = null;
         if (this._pendingRtc === rtc) this._pendingRtc = null;
         this._mediaPath = 'rtc-pending';
+        this._rtcPendingAt = Date.now();
         this._rtcLink = { candidateType: null, rttMs: null, jitterMs: null, lossPct: null };
         this._updateTransportBadge();
         rtc.onmedia = (e) => {
@@ -6047,6 +6144,16 @@ export class RDPClient {
             }
         };
         rtc.onerror = () => onDead('rtc-error');
+        // If the server never answers rtc-active, don't stay in rtc-pending
+        // forever: confirm the WS path so resizes and UI settle.
+        if (this._rtcPendingTimer) clearTimeout(this._rtcPendingTimer);
+        this._rtcPendingTimer = setTimeout(() => {
+            this._rtcPendingTimer = null;
+            if (this._mediaPath === 'rtc-pending' && this._rtc === rtc) {
+                console.warn('[RDPClient] RTC upgrade not confirmed in time, staying on WS');
+                this._downgradeToWs('rtc-upgrade-timeout');
+            }
+        }, 3000);
         this._sendMessage({ type: 'rtc-upgrade', route: 'rtc' });
         console.log('[RDPClient] RTC DC open, media upgrading');
     }
@@ -6146,6 +6253,7 @@ export class RDPClient {
     _confirmMediaPath(path, link = null) {
         const changed = this._mediaPath !== path;
         this._mediaPath = path;
+        if (this._rtcPendingTimer) { clearTimeout(this._rtcPendingTimer); this._rtcPendingTimer = null; }
         if (path === 'rtc') {
             this._rtcFailCount = 0;
             this._rtcGiveUp = false;
@@ -6168,14 +6276,12 @@ export class RDPClient {
             }
         }
         // Apply any resize that was deferred while the switch was in flight.
+        // The path is confirmed now, so re-evaluate right away (debounced).
         if (this._pendingResizeCheck) {
             this._pendingResizeCheck = false;
-            clearTimeout(this._resizeTimeout);
-            this._resizeTimeout = setTimeout(() => {
-                if (this._isConnected && this._mediaPath !== 'rtc-pending' && !this._rtcDialing) {
-                    this._handleResize();
-                }
-            }, 800);
+            clearTimeout(this._pendingResizeTimer);
+            this._pendingResizeTimer = null;
+            this._handleResize();
         }
         this._updateTransportBadge();
         if (path === 'rtc') {
@@ -6193,6 +6299,7 @@ export class RDPClient {
     }
 
     _downgradeToWs(reason) {
+        if (this._rtcPendingTimer) { clearTimeout(this._rtcPendingTimer); this._rtcPendingTimer = null; }
         const active = this._activeLink();
         if (this._pendingRtc && this._pendingRtc !== active) {
             try { this._pendingRtc.close(); } catch {}
@@ -6300,7 +6407,7 @@ export class RDPClient {
 
     _handleMessage(event) {
         if (!event?._counted) {
-            const rxLen = event?.data instanceof ArrayBuffer ? event.data.byteLength : (typeof event?.data === 'string' ? event.data.length : 0);
+            const rxLen = event?.data instanceof ArrayBuffer ? event.data.byteLength : (typeof event?.data === 'string' ? utf8ByteLength(event.data) : 0);
             if (rxLen) this._stats.recordRx(rxLen);
         }
         if (event.data instanceof ArrayBuffer) {
@@ -6375,6 +6482,7 @@ export class RDPClient {
                     this._handleConnected(msg);
                     break;
                 case 'resize':
+                    this._onResizeAck();
                     this._handleServerResize(msg.width, msg.height);
                     break;
                 case 'pong':
@@ -6392,6 +6500,7 @@ export class RDPClient {
                 case 'sessionInfo':
                     this._sessionInfo = { ...(this._sessionInfo || {}), ...msg };
                     if (this._el?.routePop?.classList.contains('open')) this._renderRoutePop();
+                    if (msg.load || msg.transcoder) this._updateLoadMetric();
                     break;
                 case 'rtc-answer':
                 case 'rtc-ice':
@@ -6432,6 +6541,12 @@ export class RDPClient {
     _handleConnected(msg) {
         this._isConnected = true;
         this._connectedAt = Date.now();
+        this._firstFrameSeen = false;
+        this._resizeInFlight = 0;
+        this._pendingResize = null;
+        this._pendingResizeCheck = false;
+        this._rtcPendingAt = 0;
+        if (this._rtcPendingTimer) { clearTimeout(this._rtcPendingTimer); this._rtcPendingTimer = null; }
         this._sessionInfo = { width: msg.width, height: msg.height, codec: null, gfx: false };
         this._lastFrameGapAt = 0;
         this._frameGapCount = 0;
@@ -6555,6 +6670,14 @@ export class RDPClient {
         this._rttValues = [];
         this._rtcRttTimes = [];
         this._rtcRttValues = [];
+        if (this._pendingResizeTimer) { clearTimeout(this._pendingResizeTimer); this._pendingResizeTimer = null; }
+        if (this._resizeTimeout) { clearTimeout(this._resizeTimeout); this._resizeTimeout = null; }
+        if (this._resizeInFlightTimer) { clearTimeout(this._resizeInFlightTimer); this._resizeInFlightTimer = null; }
+        this._resizeInFlight = 0;
+        this._pendingResize = null;
+        this._pendingResizeCheck = false;
+        this._hideResizeOverlay();
+        this._firstFrameSeen = false;
         if (this._badgeTimer) { clearTimeout(this._badgeTimer); this._badgeTimer = null; }
         this._updateTransportBadge();
         this._stopRouteLoop();
@@ -7331,10 +7454,11 @@ export class RDPClient {
 
         if (!this._isInputFocused()) return;
 
-        // While an IME is composing (CJK, dead keys, etc.) let the browser handle
-        // the event so the composition window works; committed text is delivered
-        // separately via _handleCompositionEnd. keyCode 229 == process key.
-        if (e.isComposing || e.keyCode === 229 || e.key === 'Process') return;
+        // While a local IME is composing (CJK, dead keys, etc.) let the browser
+        // handle the event so the composition window works; committed text is
+        // delivered separately via _handleCompositionEnd. keyCode 229 == process key.
+        // Remote-IME mode falls through and forwards the physical scancode.
+        if (this._localImeEnabled() && (e.isComposing || e.keyCode === 229 || e.key === 'Process')) return;
 
         e.preventDefault();
         this._trackKeyDown(e);
@@ -7405,7 +7529,7 @@ export class RDPClient {
         // forwarded, the matching key-up must always be sent too, otherwise the
         // remote keeps the key logically held (stuck modifier -> phantom
         // shortcuts such as Win+L).
-        if (e.isComposing || e.keyCode === 229 || e.key === 'Process') {
+        if (this._localImeEnabled() && (e.isComposing || e.keyCode === 229 || e.key === 'Process')) {
             this._releaseKey(e.code, e.key);
             return;
         }
@@ -7555,7 +7679,32 @@ export class RDPClient {
         this._composing = false;
         const data = (e && typeof e.data === 'string') ? e.data : (this._el?.ime?.value || '');
         if (this._el?.ime) this._el.ime.value = '';
-        if (data) this._sendUnicodeText(data);
+        // Remote-IME mode: committed text must go through scancodes, never Unicode.
+        if (this._localImeEnabled() && data) this._sendUnicodeText(data);
+    }
+
+    /** True when the browser/OS IME should compose locally (setting `localIme`). */
+    _localImeEnabled() {
+        return this.getSetting?.('localIme') !== false && this.options.localIme !== false;
+    }
+
+    /**
+     * Apply IME mode: local IME composes in the browser and sends committed text
+     * as Unicode; remote mode makes the capture field readOnly so the OS IME
+     * stays out of the way and raw scancodes reach the remote IME.
+     */
+    _applyImeMode(local) {
+        const enabled = local !== false;
+        if (this._el?.ime) {
+            try { this._el.ime.readOnly = !enabled; } catch {}
+            this._el.ime.value = '';
+        }
+        if (!enabled) {
+            this._composing = false;
+            // Abort an in-progress local composition so it doesn't commit later.
+            try { this._el?.ime?.blur?.(); } catch {}
+            if (this._isConnected) this._focusInput();
+        }
     }
 
     // --------------------------------------------------
@@ -8285,48 +8434,108 @@ export class RDPClient {
         return { width, height };
     }
 
+    _resizeBlocked() {
+        // Only guard the very first frames after connect (the RDP session is
+        // still creating surfaces) and a media-path switch that is actively
+        // being confirmed. A background RTC probe never moves media, so it
+        // must NOT block resizes (it could last up to rtcTimeoutMs, which made
+        // resizes appear to hang for ~5 s whenever the periodic route loop
+        // started a probe).
+        if (Date.now() - (this._connectedAt || 0) < 1500 && !this._firstFrameSeen) return true;
+        if (this._mediaPath === 'rtc-pending') {
+            // A confirmed switch applies at the next frame boundary; if the
+            // server never confirms, stop waiting after a short grace period
+            // instead of blocking resizes indefinitely.
+            return Date.now() - (this._rtcPendingAt || 0) < 1500;
+        }
+        return false;
+    }
+
     _handleResize() {
         if (!this._isConnected) return;
 
+        // Coalesce bursts: keep only the latest pending evaluation.
         if (this._resizeTimeout) {
             clearTimeout(this._resizeTimeout);
+            this._resizeTimeout = null;
         }
 
         // Fullscreen transitions fire a burst of resizes during the animation.
         // Use a very short delay for fullscreen so the desktop starts adjusting
-        // right away; window drags use the normal (short) debounce.
+        // right away; window drags / DevTools docking use the configured debounce.
         const sinceFullscreen = Date.now() - (this._lastFullscreenChange || 0);
-        const delay = sinceFullscreen < 800 ? 80 : this.options.resizeDebounceMs;
+        const delay = sinceFullscreen < 800 ? 60 : this.options.resizeDebounceMs;
 
         this._resizeTimeout = setTimeout(() => {
+            this._resizeTimeout = null;
             if (!this._isConnected) return;
 
-            // Don't resize during the post-connect stabilization window or while
-            // an RTC media switch is in flight: a resize racing the sender switch
-            // makes the remote host reset the RDP transport (first-connect drop).
-            const sinceConnect = Date.now() - (this._connectedAt || 0);
-            if (sinceConnect < 4000
-                || this._mediaPath === 'rtc-pending'
-                || this._rtcDialing) {
+            if (this._resizeBlocked()) {
                 this._pendingResizeCheck = true;
                 clearTimeout(this._pendingResizeTimer);
                 this._pendingResizeTimer = setTimeout(() => {
                     this._pendingResizeTimer = null;
-                    this._handleResize();
-                }, 1000);
+                    if (this._isConnected) this._handleResize();
+                }, 150);
                 return;
             }
-
-            const { width, height } = this._getAvailableDimensions();
-            
-            if ((width !== this._canvas.width || height !== this._canvas.height) &&
-                (width !== this._lastRequestedWidth || height !== this._lastRequestedHeight)) {
-                this._lastRequestedWidth = width;
-                this._lastRequestedHeight = height;
-                this._showResizeOverlay();
-                this._sendMessage({ type: 'resize', width, height });
-            }
+            this._pendingResizeCheck = false;
+            this._sendPendingResize();
         }, delay);
+    }
+
+    /**
+     * Send the latest resize request, throttling repeated window drags while a
+     * previous request is still in flight so the session catches up quickly
+     * without flooding the RDP server.
+     */
+    _sendPendingResize() {
+        if (!this._isConnected || this._resizeBlocked()) return;
+        const { width, height } = this._getAvailableDimensions();
+        if (width === this._lastRequestedWidth && height === this._lastRequestedHeight) {
+            this._pendingResize = null;
+            return;
+        }
+        if (this._resizeInFlight) {
+            // One request at a time: remember the latest size, it goes out as
+            // soon as the in-flight request is acked (or times out).
+            this._pendingResize = { width, height };
+            if (!this._pendingResizeTimer) {
+                this._pendingResizeTimer = setTimeout(() => {
+                    this._pendingResizeTimer = null;
+                    if (this._isConnected && !this._resizeBlocked()) this._sendPendingResize();
+                }, 200);
+            }
+            return;
+        }
+        this._pendingResize = null;
+        this._lastRequestedWidth = width;
+        this._lastRequestedHeight = height;
+        const sentAt = Date.now();
+        this._resizeInFlight = sentAt;
+        this._showResizeOverlay();
+        this._sendMessage({ type: 'resize', width, height });
+        // Clear the in-flight flag when the server acks (case 'resize') or after
+        // a short timeout so a lost ack can't stall further resizes.
+        if (this._resizeInFlightTimer) clearTimeout(this._resizeInFlightTimer);
+        this._resizeInFlightTimer = setTimeout(() => {
+            this._resizeInFlightTimer = null;
+            if (this._resizeInFlight !== sentAt) return;
+            this._resizeInFlight = 0;
+            if (this._isConnected && !this._resizeBlocked()) this._sendPendingResize();
+        }, 350);
+    }
+
+    _onResizeAck() {
+        if (this._resizeInFlightTimer) {
+            clearTimeout(this._resizeInFlightTimer);
+            this._resizeInFlightTimer = null;
+        }
+        this._resizeInFlight = 0;
+        if (!this._isConnected || this._resizeBlocked()) return;
+        clearTimeout(this._pendingResizeTimer);
+        this._pendingResizeTimer = null;
+        this._sendPendingResize();
     }
 
     /** Show the "adjusting resolution" overlay; hidden on first new frame or timeout. */

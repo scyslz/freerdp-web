@@ -6,6 +6,10 @@ import {
     formatBitrate,
     formatByteRate,
     formatBytes,
+    utf8ByteLength,
+    formatNet,
+    byteRateTier,
+    bitrateTier,
 } from './rdp-stats.js';
 
 // Controllable fake clock.
@@ -111,9 +115,9 @@ const now = () => T;
 assert.equal(formatFps(59.6), '60');
 assert.equal(formatFps(null), '--');
 assert.equal(formatBitrate(999), '999 bps');
-assert.equal(formatBitrate(1500), '1.5 Kbps');
-assert.equal(formatBitrate(8.24e6), '8.2 Mbps');
-assert.equal(formatBitrate(2.5e9), '2.50 Gbps');
+assert.equal(formatBitrate(1500), '2 Kbps');
+assert.equal(formatBitrate(8.24e6), '8 Mbps');
+assert.equal(formatBitrate(2.5e9), '3 Gbps');
 assert.equal(formatBitrate(-1), '--');
 assert.equal(formatByteRate(512), '512 B/s');
 assert.equal(formatByteRate(1536), '1.5 KB/s');
@@ -137,5 +141,25 @@ assert.equal(formatBytes(2 * 1073741824), '2.0 GB');
         `bucket count unbounded: ${m._buckets.length}`,
     );
 }
+
+// --- UTF-8 byte length counts bytes, not UTF-16 code units ---
+assert.equal(utf8ByteLength(''), 0);
+assert.equal(utf8ByteLength('abc'), 3);
+assert.equal(utf8ByteLength('中文'), 6);
+assert.equal(utf8ByteLength('😀'), 4);
+
+// --- formatNet: per-direction adaptive units for the HUD network metric ---
+assert.equal(formatNet(0, 0), '↓0 B/s ↑0 B/s');
+assert.equal(formatNet(512, 1536), '↓512 B/s ↑1.5 KB/s');
+assert.equal(formatNet(2048, 3 * 1048576), '↓2.0 KB/s ↑3.0 MB/s');
+assert.equal(formatNet(null, -1), '--');
+assert.equal(byteRateTier(512), 0);
+assert.equal(byteRateTier(1536), 1);
+assert.equal(byteRateTier(3 * 1048576), 2);
+assert.equal(byteRateTier(-1), -1);
+assert.equal(bitrateTier(999), 0);
+assert.equal(bitrateTier(1500), 1);
+assert.equal(bitrateTier(8.24e6), 2);
+assert.equal(bitrateTier(2.5e9), 3);
 
 console.log('rdp-stats: OK');

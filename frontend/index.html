@@ -5,11 +5,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="apple-mobile-web-app-title" content="RDP Web Client">
     <meta name="theme-color" content="#0a0a1a">
-    <link rel="icon" type="image/x-icon" href="/favicons/favicon.ico">
-    <link rel="apple-touch-icon" sizes="180x180" href="/favicons/apple-touch-icon.png">
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicons/favicon-32x32.png">
-    <link rel="icon" type="image/png" sizes="16x16" href="/favicons/favicon-16x16.png">
-    <link rel="manifest" href="/favicons/site.webmanifest">
+    <link rel="icon" type="image/x-icon" href="./favicons/favicon.ico">
+    <link rel="apple-touch-icon" sizes="180x180" href="./favicons/apple-touch-icon.png">
+    <link rel="icon" type="image/png" sizes="32x32" href="./favicons/favicon-32x32.png">
+    <link rel="icon" type="image/png" sizes="16x16" href="./favicons/favicon-16x16.png">
+    <link rel="manifest" href="./favicons/site.webmanifest">
     <title>RDP Web Client</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -49,7 +49,7 @@
         import { RDPClient } from './rdp-client.js';
 
         // Create the RDP client instance.
-        // wsUrl defaults to same-origin /ws/ (nginx proxies to the backend).
+        // wsUrl defaults to the page-relative `ws/` (nginx proxies it to the backend).
         const client = new RDPClient(document.getElementById('rdp-container'), {
             showTopBar: true,
             showBottomBar: true,

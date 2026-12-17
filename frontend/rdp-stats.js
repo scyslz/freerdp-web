@@ -204,9 +204,9 @@ export function formatFps(fps) {
 export function formatBitrate(bps) {
     if (!_valid(bps)) return '--';
     if (bps < 1000) return `${Math.round(bps)} bps`;
-    if (bps < 1e6) return `${(bps / 1e3).toFixed(1)} Kbps`;
-    if (bps < 1e9) return `${(bps / 1e6).toFixed(1)} Mbps`;
-    return `${(bps / 1e9).toFixed(2)} Gbps`;
+    if (bps < 1e6) return `${Math.round(bps / 1e3)} Kbps`;
+    if (bps < 1e9) return `${Math.round(bps / 1e6)} Mbps`;
+    return `${Math.round(bps / 1e9)} Gbps`;
 }
 
 /** @param {number|null|undefined} Bps Bytes per second (binary 1024 units). */
@@ -214,7 +214,71 @@ export function formatByteRate(Bps) {
     if (!_valid(Bps)) return '--';
     if (Bps < 1024) return `${Math.round(Bps)} B/s`;
     if (Bps < 1024 * 1024) return `${(Bps / 1024).toFixed(1)} KB/s`;
-    return `${(Bps / 1048576).toFixed(1)} MB/s`;
+    if (Bps < 1024 * 1024 * 1024) return `${(Bps / 1048576).toFixed(1)} MB/s`;
+    return `${(Bps / 1073741824).toFixed(1)} GB/s`;
+}
+
+/**
+ * Unit tier (0..3) for a byte/s rate, or -1 for an invalid value.
+ * Used by the HUD to pick a box width that matches the current unit.
+ * @param {number|null|undefined} Bps
+ * @returns {number}
+ */
+export function byteRateTier(Bps) {
+    if (!_valid(Bps)) return -1;
+    if (Bps < 1024) return 0;
+    if (Bps < 1024 * 1024) return 1;
+    if (Bps < 1024 * 1024 * 1024) return 2;
+    return 3;
+}
+
+/**
+ * Unit tier (0..3) for a bit/s rate: bps, Kbps, Mbps, Gbps (-1 if invalid).
+ * @param {number|null|undefined} bps
+ * @returns {number}
+ */
+export function bitrateTier(bps) {
+    if (!_valid(bps)) return -1;
+    if (bps < 1000) return 0;
+    if (bps < 1e6) return 1;
+    if (bps < 1e9) return 2;
+    return 3;
+}
+
+/**
+ * Compact HUD network string with per-direction adaptive units.
+ * @param {number|null|undefined} rxBps Bytes/s received
+ * @param {number|null|undefined} txBps Bytes/s sent
+ * @returns {string}
+ */
+export function formatNet(rxBps, txBps) {
+    if (!_valid(rxBps) && !_valid(txBps)) return '--';
+    return `↓${formatByteRate(rxBps)} ↑${formatByteRate(txBps)}`;
+}
+
+/**
+ * UTF-8 byte length of a JS string (TextEncoder when available, manual fallback).
+ * @param {string} s
+ * @returns {number}
+ */
+export function utf8ByteLength(s) {
+    if (typeof s !== 'string' || !s.length) return 0;
+    if (typeof TextEncoder !== 'undefined') {
+        if (!utf8ByteLength._enc) utf8ByteLength._enc = new TextEncoder();
+        return utf8ByteLength._enc.encode(s).length;
+    }
+    let bytes = 0;
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c < 0x80) bytes += 1;
+        else if (c < 0x800) bytes += 2;
+        else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length
+            && s.charCodeAt(i + 1) >= 0xdc00 && s.charCodeAt(i + 1) <= 0xdfff) {
+            bytes += 4;
+            i++;
+        } else bytes += 3;
+    }
+    return bytes;
 }
 
 /** @param {number|null|undefined} n Cumulative byte count (binary 1024 units). */

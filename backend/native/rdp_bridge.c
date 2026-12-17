@@ -106,6 +106,11 @@ typedef struct {
     uint32_t last_frame_ms;           /* Monotonic ms of last completed frame */
     uint32_t events_dropped;          /* GFX events dropped (queue full) */
 
+    /* AVC444 -> AVC420 FFmpeg transcoder load accounting (protected by gfx_mutex) */
+    uint64_t avc_busy_us;             /* Cumulative wall time spent transcoding */
+    uint64_t avc_frames;              /* Frames sent through the transcoder */
+    uint32_t avc_last_busy_ms;        /* Last single-frame transcode time (ms) */
+
     /* Frame dimensions (tracked for resize detection) */
     int frame_width;
     int frame_height;
@@ -330,6 +335,14 @@ uint32_t rdp_get_session_id(RdpSession* session)
     return ((BridgeContext*)session)->session_id;
 }
 
+/* Monotonic microseconds (for per-session work accounting). */
+static uint64_t monotonic_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)(ts.tv_nsec / 1000);
+}
+
 /* Snapshot connection diagnostics (all outputs optional). */
 __attribute__((visibility("default")))
 void rdp_get_diagnostics(RdpSession* session, uint32_t* frames, uint32_t* last_frame_ms,
@@ -345,6 +358,32 @@ void rdp_get_diagnostics(RdpSession* session, uint32_t* frames, uint32_t* last_f
         *queue_depth = ctx->gfx_event_count;
         pthread_mutex_unlock(&ctx->gfx_event_mutex);
     }
+}
+
+/* Snapshot the AVC444 -> AVC420 FFmpeg transcoder workload for this session.
+ *   busy_us   cumulative wall time spent decoding+converting+encoding
+ *   frames    number of transcoded frames
+ *   active    true while the transcoder is initialised for a surface
+ *   last_ms   duration of the most recent transcoded frame (ms)
+ * All outputs are optional. */
+__attribute__((visibility("default")))
+void rdp_get_transcoder_stats(RdpSession* session, uint64_t* busy_us, uint64_t* frames,
+                              int* active, uint32_t* last_ms)
+{
+    if (!session) {
+        if (busy_us) *busy_us = 0;
+        if (frames) *frames = 0;
+        if (active) *active = 0;
+        if (last_ms) *last_ms = 0;
+        return;
+    }
+    BridgeContext* ctx = (BridgeContext*)session;
+    pthread_mutex_lock(&ctx->gfx_mutex);
+    if (busy_us) *busy_us = ctx->avc_busy_us;
+    if (frames) *frames = ctx->avc_frames;
+    if (active) *active = ctx->transcoder_initialized ? 1 : 0;
+    if (last_ms) *last_ms = ctx->avc_last_busy_ms;
+    pthread_mutex_unlock(&ctx->gfx_mutex);
 }
 
 /* Set maximum allowed sessions (called from Python at startup) */
@@ -786,6 +825,9 @@ RdpSession* rdp_create(
     ctx->frames_received = 0;
     ctx->last_frame_ms = 0;
     ctx->events_dropped = 0;
+    ctx->avc_busy_us = 0;
+    ctx->avc_frames = 0;
+    ctx->avc_last_busy_ms = 0;
     pthread_mutex_init(&ctx->audio_mutex, NULL);
     pthread_mutex_init(&ctx->opus_mutex, NULL);
     pthread_mutex_init(&ctx->gfx_mutex, NULL);
@@ -2664,6 +2706,7 @@ static bool transcode_avc444(BridgeContext* ctx, const RDPGFX_SURFACE_COMMAND* c
     *out_size = 0;
     if (!ctx->transcoder_initialized || !cmd || !cmd->extra) return false;
 
+    const uint64_t t_start = monotonic_us();
     INT32 rc;
     if (cmd->codecId == RDPGFX_CODECID_AVC420) {
         const RDPGFX_AVC420_BITMAP_STREAM* bs = cmd->extra;
@@ -2686,6 +2729,10 @@ static bool transcode_avc444(BridgeContext* ctx, const RDPGFX_SURFACE_COMMAND* c
         fprintf(stderr, "[rdp_bridge] AVC decode failed (codec=0x%04X rc=%d), dropping frame\n",
                 cmd->codecId, rc);
         ctx->avc_force_idr = true;
+        /* Even failed work costs CPU, so account for it. */
+        uint64_t failed_us = monotonic_us() - t_start;
+        ctx->avc_busy_us += failed_us;
+        ctx->avc_last_busy_ms = (uint32_t)(failed_us / 1000ull);
         return false;
     }
 
@@ -2735,6 +2782,12 @@ static bool transcode_avc444(BridgeContext* ctx, const RDPGFX_SURFACE_COMMAND* c
     if (ctx->encode_pkt->flags & AV_PKT_FLAG_KEY)
         ctx->avc_force_idr = false;
     av_packet_unref(ctx->encode_pkt);
+
+    /* Account for the full transcode (decode + colour convert + x264 encode). */
+    uint64_t elapsed_us = monotonic_us() - t_start;
+    ctx->avc_busy_us += elapsed_us;
+    ctx->avc_frames++;
+    ctx->avc_last_busy_ms = (uint32_t)(elapsed_us / 1000ull);
     return true;
 }
 
