@@ -1187,12 +1187,13 @@ class RDPBridge:
         st_prev_frames = self._frame_count
         st_started = tc_prev_time
         
-        # Frame-aligned batching: accumulate binary wire messages produced by
-        # this frame and send them in a single send_bytes at the frame boundary.
-        # This replaces one send_bytes/await per tile with one await per frame.
-        # JSON payloads (clipboard, keyboard indicators) are sent as text and
-        # never enter the batch (they have no wire magic and cannot be split).
+        # Hybrid batching: accumulate binary wire messages, but flush early on
+        # frame boundary, size threshold, or queue drain — whichever comes first.
+        # This cuts WS frame count for normal frames while bounding latency for
+        # large/slow frames (tiles that span multiple polls must not stall).
+        # JSON payloads (clipboard, keyboard indicators) stay on send_text.
         batch = bytearray()
+        BATCH_FLUSH_BYTES = 48 * 1024  # flush mid-frame past this to bound latency
 
         async def flush_batch():
             nonlocal batch
@@ -1207,7 +1208,7 @@ class RDPBridge:
                 # Run rdp_poll AND any queued native commands on the same
                 # executor thread so all FreeRDP calls are serialized.
                 result = await asyncio.get_event_loop().run_in_executor(
-                    None, self._native_poll_and_drain, 24
+                    None, self._native_poll_and_drain, 16
                 )
                 
                 poll_count += 1
@@ -1285,6 +1286,13 @@ class RDPBridge:
                             batch.extend(msg)
                         events_sent += 1
                         self._tx_bytes += len(msg)
+                        # Size threshold: a large frame (or many tiles arrived
+                        # in one poll) must not wait for END_FRAME to transmit.
+                        # Splitting a frame across WS writes is safe: the wire
+                        # message order is unchanged, so the worker still sees
+                        # STFR -> tiles -> ENFR in sequence.
+                        if len(batch) >= BATCH_FLUSH_BYTES:
+                            await flush_batch()
 
                     # Track frame boundaries
                     if gfx_event.type == RDP_GFX_EVENT_START_FRAME:
@@ -1308,7 +1316,7 @@ class RDPBridge:
                 # Non-frame control messages (pointer PPOS/PSYS/PSET, etc.) have
                 # no END_FRAME to flush them. If the queue is drained and no
                 # END_FRAME arrived, flush now so they never stall beyond one
-                # poll cycle (24ms).
+                # poll cycle (16ms).
                 if batch and (not frame_completed or not self._lib.rdp_gfx_has_events(self._session)):
                     await flush_batch()
                 

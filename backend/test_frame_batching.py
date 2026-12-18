@@ -218,9 +218,37 @@ def test_multiple_frames_are_separate_batches():
     assert bridge._frame_count == 2
 
 
+def test_large_frame_flushes_by_size_threshold():
+    """A frame whose tiles exceed BATCH_FLUSH_BYTES flushes before END_FRAME.
+
+    This bounds latency for large/slow frames: they must not wait until the
+    END_FRAME arrives to transmit. Splitting across WS writes is safe because
+    wire message order is preserved (worker still sees STFR -> tiles -> ENFR).
+    """
+    events = [
+        FakeEvent(rb.RDP_GFX_EVENT_START_FRAME, 9),
+        FakeEvent(rb.RDP_GFX_EVENT_WEBP_TILE, 9),
+        FakeEvent(rb.RDP_GFX_EVENT_WEBP_TILE, 9),
+        FakeEvent(rb.RDP_GFX_EVENT_WEBP_TILE, 9),
+        FakeEvent(rb.RDP_GFX_EVENT_END_FRAME, 9),
+    ]
+    big = b'WEBP' + b'x' * (20 * 1024)  # 3 tiles ~60KB > 48KB threshold
+    def big_builder(event):
+        if event.type == rb.RDP_GFX_EVENT_WEBP_TILE:
+            return big
+        return simple_builder(event)
+    bridge, sender = make_bridge([events], big_builder)
+    asyncio.run(run_stream(bridge))
+    # Must have flushed at least twice (mid-frame size threshold + END_FRAME),
+    # proving a large frame is not held until END_FRAME.
+    assert len(sender.binary) >= 2, len(sender.binary)
+    assert bridge._frame_count == 1
+
+
 if __name__ == '__main__':
     test_frame_messages_batched_together()
     test_control_messages_flush_without_end_frame()
     test_clipboard_text_not_batched()
     test_multiple_frames_are_separate_batches()
-    print('backend frame batching tests: 4 passed')
+    test_large_frame_flushes_by_size_threshold()
+    print('backend frame batching tests: 5 passed')
