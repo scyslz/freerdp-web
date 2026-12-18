@@ -2117,8 +2117,8 @@ export class RDPClient {
         this._rtcRttValues = [];
         this._rtcRttTimes = [];
         this._rtcRttValues = [];
-        this._pingIntervalMs = this.options.pingIntervalMs || 2000;
-        this._pingTimeoutMs = this.options.pingTimeoutMs || 3000;
+        this._pingIntervalMs = this.options.pingIntervalMs || 10000;
+        this._pingTimeoutMs = this.options.pingTimeoutMs || 20000;
         const queryMode = getTransportModeFromQuery();
         const initRouteRaw = this.options.routeMode || this.options.transportMode || queryMode || this.options.transport || 'auto';
         const initRoute = (initRouteRaw === 'p2p' || initRouteRaw === 'turn') ? 'rtc' : initRouteRaw;

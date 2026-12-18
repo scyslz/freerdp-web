@@ -650,8 +650,12 @@ async def main():
     # Explicit WS ping/pong so dead peers/proxies are detected quickly rather
     # than leaving sessions hanging (nginx proxy_read_timeout is already 3600s).
     # 25s interval well under typical 60s idle timeouts; 20s timeout is strict.
+    # Keepalive is handled by the frontend application-layer ping/pong
+    # (rdp-client.js sends every 10s, 20s timeout). Disabling the library's
+    # protocol-level ping avoids "1011 keepalive ping timeout" disconnects on
+    # reverse-proxy/CDN links that pass JSON frames but drop WS Ping frames.
     async with serve(handle_client, host, port, process_request=process_request,
-                     ping_interval=25, ping_timeout=20, max_size=2**21):
+                     ping_interval=None, ping_timeout=None, max_size=2**21):
         logger.info("Server is running. Press Ctrl+C to stop.")
         await asyncio.Future()  # Run forever
 
