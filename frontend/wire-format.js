@@ -115,6 +115,97 @@ export function writeU32LE(data, offset, value) {
 }
 
 // ============================================================================
+// Aggregate message splitter (server batches multiple wire messages into one
+// WebSocket binary frame). Must mirror backend/wire_format.py byte layouts.
+// ============================================================================
+
+/**
+ * Length of a single wire message starting at `offset` in `data`.
+ * Returns 0 when the magic is unknown/incomplete or the declared payload is
+ * truncated; the caller uses 0 to abort splitting and treat the frame as a
+ * single legacy message (backward compatibility).
+ */
+function wireMessageLength(data, offset) {
+    if (offset + 4 > data.length) return 0;
+    const magic = String.fromCharCode(data[offset], data[offset + 1], data[offset + 2], data[offset + 3]);
+    switch (magic) {
+        // Fixed-length messages (struct formats in backend/wire_format.py)
+        case 'SURF': return 12;   // <4sHHHH
+        case 'DELS': return 6;    // <4sH
+        case 'MAPS': return 10;   // <4sHHH
+        case 'STFR': return 8;    // <4sI
+        case 'ENFR': return 8;    // <4sI
+        case 'SFIL': return 22;   // <4sIHhhHHI
+        case 'S2SF': return 24;   // <4sIHHhhHHhh
+        case 'S2CH': return 20;   // <4sIHHhhHH
+        case 'C2SF': return 16;   // <4sIHHhh
+        case 'EVCT': return 10;   // <4sIH
+        case 'RSGR': return 8;    // <4sHH
+        case 'CAPS': return 12;   // <4sII
+        case 'INIT': return 16;   // <4sIII
+        case 'PPOS': return 8;    // <4sHH
+        case 'PSYS': return 5;    // <4sB
+        case 'FACK': return 16;   // <4sIII
+        // Variable-length: 22-byte header with u32 data size at offset 18
+        case 'PROG':
+        case 'CLRC':
+        case 'WEBP':
+        case 'TILE': {
+            if (offset + 22 > data.length) return 0;
+            const size = readU32LE(data, offset + 18);
+            return 22 + size;
+        }
+        // H264: 29-byte header, sizes at 21 (nal) and 25 (chroma)
+        case 'H264': {
+            if (offset + 29 > data.length) return 0;
+            const nalSize = readU32LE(data, offset + 21);
+            const chromaSize = readU32LE(data, offset + 25);
+            return 29 + nalSize + chromaSize;
+        }
+        // OPUS: 12-byte header (sampleRate u32, channels u16, frameSize u16)
+        case 'OPUS': {
+            if (offset + 12 > data.length) return 0;
+            return 12 + readU16LE(data, offset + 10);
+        }
+        // AUDI/AUDI raw audio: defined in protocol but not emitted by backend;
+        // mirror the OPUS frame-size layout defensively (12-byte header).
+        case 'AUDI': {
+            if (offset + 12 > data.length) return 0;
+            return 12 + readU16LE(data, offset + 10);
+        }
+        // PSET: 16-byte header with u32 BGRA data length at offset 12
+        case 'PSET': {
+            if (offset + 16 > data.length) return 0;
+            return 16 + readU32LE(data, offset + 12);
+        }
+        default:
+            return 0;
+    }
+}
+
+/**
+ * Split an aggregated binary WebSocket frame into individual wire messages.
+ * Returns an array of Uint8Array views into `data` (no copies). If the buffer
+ * cannot be split cleanly (unknown magic, truncated payload, trailing bytes),
+ * returns [data] so a single legacy message still parses exactly as before.
+ *
+ * @param {Uint8Array} data
+ * @returns {Uint8Array[]}
+ */
+export function splitWireMessages(data) {
+    if (!data || data.length === 0) return [];
+    const parts = [];
+    let offset = 0;
+    while (offset < data.length) {
+        const len = wireMessageLength(data, offset);
+        if (len <= 0 || offset + len > data.length) return [data];
+        parts.push(data.subarray(offset, offset + len));
+        offset += len;
+    }
+    return parts.length ? parts : [data];
+}
+
+// ============================================================================
 // Message Parsers (server → browser)
 // ============================================================================
 

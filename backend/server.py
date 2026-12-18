@@ -654,8 +654,13 @@ async def main():
     # (rdp-client.js sends every 10s, 20s timeout). Disabling the library's
     # protocol-level ping avoids "1011 keepalive ping timeout" disconnects on
     # reverse-proxy/CDN links that pass JSON frames but drop WS Ping frames.
+    # Disable permessage-deflate: frame payloads (ClearCodec/Progressive/H264)
+    # are already compressed, so deflate burns ~15% core re-compressing them
+    # with no size benefit. Saves CPU at negligible bandwidth cost.
+    # Keep in sync with the compression=None fix from branch fix/rtc-ws-isolation.
     async with serve(handle_client, host, port, process_request=process_request,
-                     ping_interval=None, ping_timeout=None, max_size=2**21):
+                     ping_interval=None, ping_timeout=None,
+                     compression=None, max_size=2**21):
         logger.info("Server is running. Press Ctrl+C to stop.")
         await asyncio.Future()  # Run forever
 

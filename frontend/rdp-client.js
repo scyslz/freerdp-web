@@ -29,7 +29,7 @@
  */
 
 import { resolveTheme, themeToCssVars, sanitizeTheme, fontsToCss, themes } from './rdp-themes.js';
-import { Magic, matchMagic, parsePointerPosition, parsePointerSystem, parsePointerSet } from './wire-format.js';
+import { Magic, matchMagic, parsePointerPosition, parsePointerSystem, parsePointerSet, splitWireMessages } from './wire-format.js';
 import { RDPSecurityPolicy } from './rdp-security.js';
 import { WsTransport, RtcMediaTransport, getTransportModeFromQuery, getStunUrlsFromQuery, getTurnFromQuery, expandStunServers, expandIceServers, fetchIceServers } from './rdp-transport.js';
 import { SessionStats, formatFps, formatBitrate, formatByteRate, formatBytes, utf8ByteLength } from './rdp-stats.js';
@@ -6423,73 +6423,95 @@ export class RDPClient {
         }
     }
 
+    /**
+     * Route one single (non-aggregated) binary wire message. Extracted from
+     * _handleMessage so aggregated frames can reuse the exact same logic.
+     * @param {ArrayBuffer} data
+     */
+    _handleSingleWireMessage(data) {
+        const bytes = new Uint8Array(data);
+
+        // Audio - always handle on main thread
+        if (matchMagic(bytes, Magic.OPUS)) {
+            this._handleOpusFrame(bytes);
+            return;
+        }
+        if (matchMagic(bytes, Magic.AUDI)) {
+            this._handleAudioFrame(bytes);
+            return;
+        }
+
+        // Pointer/cursor updates - handle on main thread (no GFX worker needed)
+        if (matchMagic(bytes, Magic.PPOS)) {
+            const msg = parsePointerPosition(bytes);
+            if (msg) {
+                // Server-side cursor positioning (shadow cursor mode)
+                // Most browsers don't allow setting cursor position
+            }
+            return;
+        }
+        if (matchMagic(bytes, Magic.PSYS)) {
+            const msg = parsePointerSystem(bytes);
+            if (msg) {
+                // System pointer: 0=NULL (hide), 1=DEFAULT (arrow)
+                this._canvas.style.cursor = msg.ptrType === 0 ? 'none' : 'default';
+            }
+            return;
+        }
+        if (matchMagic(bytes, Magic.PSET)) {
+            const msg = parsePointerSet(bytes);
+            if (msg) {
+                this._setCustomCursor(msg.width, msg.height, msg.hotspotX, msg.hotspotY, msg.bgraData);
+            }
+            return;
+        }
+
+        // Count bytes entering the graphics pipeline (excludes audio and
+        // pointer messages handled above). Counted once regardless of
+        // whether the worker, the pending queue or the main-thread fallback
+        // consumes the frame.
+        this._stats.recordVideoBytes(bytes.byteLength);
+
+        // When using GFX worker, route ALL non-audio frames to worker
+        // (canvas is transferred, so main thread cannot draw)
+        if (this._gfxWorkerReady && this._sendToGfxWorker(data)) {
+            return;
+        }
+
+        // If worker exists but not ready yet, queue frames
+        // (canvas is transferred, but worker hasn't confirmed ready)
+        if (this._gfxWorker && this._useOffscreenCanvas && !this._gfxWorkerReady) {
+            this._pendingGfxMessages.push({
+                msg: { type: 'binary', data },
+                transfer: [data]
+            });
+            return;
+        }
+
+        // Main thread fallback (when worker not available)
+        this._handleFrameUpdate(data);
+    }
+
     _handleMessage(event) {
         if (!event?._counted) {
             const rxLen = event?.data instanceof ArrayBuffer ? event.data.byteLength : (typeof event?.data === 'string' ? utf8ByteLength(event.data) : 0);
             if (rxLen) this._stats.recordRx(rxLen);
         }
         if (event.data instanceof ArrayBuffer) {
-            const bytes = new Uint8Array(event.data);
-            
-            // Audio - always handle on main thread
-            if (matchMagic(bytes, Magic.OPUS)) {
-                this._handleOpusFrame(bytes);
-                return;
-            }
-            if (matchMagic(bytes, Magic.AUDI)) {
-                this._handleAudioFrame(bytes);
-                return;
-            }
-            
-            // Pointer/cursor updates - handle on main thread (no GFX worker needed)
-            if (matchMagic(bytes, Magic.PPOS)) {
-                const msg = parsePointerPosition(bytes);
-                if (msg) {
-                    // Server-side cursor positioning (shadow cursor mode)
-                    // Most browsers don't allow setting cursor position
+            // The backend may batch multiple wire messages into one WS frame.
+            // Split them and route each single message through the existing
+            // logic. A single legacy message yields one part (no behaviour change).
+            const parts = splitWireMessages(new Uint8Array(event.data));
+            if (parts.length === 1 && parts[0].byteLength === event.data.byteLength) {
+                this._handleSingleWireMessage(event.data);
+            } else {
+                for (const part of parts) {
+                    // Slice to an ArrayBuffer so postMessage can transfer it and
+                    // existing instanceof ArrayBuffer checks keep working.
+                    const ab = part.buffer.slice(part.byteOffset, part.byteOffset + part.byteLength);
+                    this._handleSingleWireMessage(ab);
                 }
-                return;
             }
-            if (matchMagic(bytes, Magic.PSYS)) {
-                const msg = parsePointerSystem(bytes);
-                if (msg) {
-                    // System pointer: 0=NULL (hide), 1=DEFAULT (arrow)
-                    this._canvas.style.cursor = msg.ptrType === 0 ? 'none' : 'default';
-                }
-                return;
-            }
-            if (matchMagic(bytes, Magic.PSET)) {
-                const msg = parsePointerSet(bytes);
-                if (msg) {
-                    this._setCustomCursor(msg.width, msg.height, msg.hotspotX, msg.hotspotY, msg.bgraData);
-                }
-                return;
-            }
-
-            // Count bytes entering the graphics pipeline (excludes audio and
-            // pointer messages handled above). Counted once regardless of
-            // whether the worker, the pending queue or the main-thread fallback
-            // consumes the frame.
-            this._stats.recordVideoBytes(bytes.byteLength);
-
-            // When using GFX worker, route ALL non-audio frames to worker
-            // (canvas is transferred, so main thread cannot draw)
-            if (this._gfxWorkerReady && this._sendToGfxWorker(event.data)) {
-                return;
-            }
-            
-            // If worker exists but not ready yet, queue frames
-            // (canvas is transferred, but worker hasn't confirmed ready)
-            if (this._gfxWorker && this._useOffscreenCanvas && !this._gfxWorkerReady) {
-                this._pendingGfxMessages.push({
-                    msg: { type: 'binary', data: event.data },
-                    transfer: [event.data]
-                });
-                return;
-            }
-            
-            // Main thread fallback (when worker not available)
-            this._handleFrameUpdate(event.data);
             return;
         }
 

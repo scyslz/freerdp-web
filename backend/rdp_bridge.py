@@ -1187,12 +1187,27 @@ class RDPBridge:
         st_prev_frames = self._frame_count
         st_started = tc_prev_time
         
+        # Frame-aligned batching: accumulate binary wire messages produced by
+        # this frame and send them in a single send_bytes at the frame boundary.
+        # This replaces one send_bytes/await per tile with one await per frame.
+        # JSON payloads (clipboard, keyboard indicators) are sent as text and
+        # never enter the batch (they have no wire magic and cannot be split).
+        batch = bytearray()
+
+        async def flush_batch():
+            nonlocal batch
+            if not batch:
+                return
+            payload = bytes(batch)
+            batch = bytearray()
+            await self.sender.send_bytes(payload)
+
         while self.running:
             try:
                 # Run rdp_poll AND any queued native commands on the same
                 # executor thread so all FreeRDP calls are serialized.
                 result = await asyncio.get_event_loop().run_in_executor(
-                    None, self._native_poll_and_drain, 16
+                    None, self._native_poll_and_drain, 24
                 )
                 
                 poll_count += 1
@@ -1253,23 +1268,31 @@ class RDPBridge:
                     )
                     if ret != 0:
                         break
-                    
-                    # Send event (all types including VIDEO_FRAME are handled by _build_gfx_event_message)
+
+                    # encodeCpuPct must measure only the synchronous wire-format
+                    # build. send_bytes (and any await suspension) is excluded.
                     t_enc0 = time.thread_time()
                     msg = self._build_gfx_event_message(gfx_event)
+                    self._cpu_encode_s += max(time.thread_time() - t_enc0, 0.0)
+
                     if msg:
-                        if gfx_event.type == RDP_GFX_EVENT_CLIPBOARD_TEXT:
+                        # JSON payloads (clipboard text, keyboard indicators)
+                        # are text frames, not binary wire messages: keep them
+                        # on the immediate send_text path, outside the batch.
+                        if msg[:1] == b'{':
                             await self.sender.send_text(msg.decode('utf-8'))
                         else:
-                            await self.sender.send_bytes(msg)
+                            batch.extend(msg)
                         events_sent += 1
                         self._tx_bytes += len(msg)
-                    self._cpu_encode_s += max(time.thread_time() - t_enc0, 0.0)
-                    
+
                     # Track frame boundaries
                     if gfx_event.type == RDP_GFX_EVENT_START_FRAME:
                         current_frame_id = gfx_event.frame_id
                     elif gfx_event.type == RDP_GFX_EVENT_END_FRAME:
+                        # Flush exactly at the frame boundary so START_FRAME,
+                        # its tiles and END_FRAME stay in one batch.
+                        await flush_batch()
                         # Mark frame as completed - stop processing until next poll
                         # This ensures we don't send StartFrame(N+1) before all data is ready
                         frame_completed = True
@@ -1281,6 +1304,13 @@ class RDPBridge:
                             self.sender = self._pending_sender
                             self._pending_sender = None
                             logger.info(f"Media sender switched at frame {current_frame_id}")
+
+                # Non-frame control messages (pointer PPOS/PSYS/PSET, etc.) have
+                # no END_FRAME to flush them. If the queue is drained and no
+                # END_FRAME arrived, flush now so they never stall beyond one
+                # poll cycle (24ms).
+                if batch and (not frame_completed or not self._lib.rdp_gfx_has_events(self._session)):
+                    await flush_batch()
                 
                 # Note: H264/Progressive frames are now in GFX queue as VIDEO_FRAME events,
                 # so no separate H264 queue draining is needed.
@@ -1369,7 +1399,14 @@ class RDPBridge:
             except Exception as e:
                 logger.error(f"Frame streaming error: {e}")
                 await asyncio.sleep(0)
-        
+
+        # Flush any pending control messages left at shutdown so they aren't
+        # dropped silently (e.g. disconnect during a non-frame message).
+        try:
+            await flush_batch()
+        except Exception:
+            pass
+
         logger.info(f"[{self._log_context()}] Frame streaming ended after {self._frame_count} frames; "
                     f"{self._diagnostics()}; reason={disconnect_reason or 'client/normal'}")
         
