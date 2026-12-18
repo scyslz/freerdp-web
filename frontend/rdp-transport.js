@@ -72,6 +72,13 @@ export async function fetchIceServers(url = 'ice-servers', timeoutMs = 4000) {
     }
 }
 
+// mDNS host candidates contain a "<uuid>.local" address that aioice on the
+// backend cannot resolve. Sending them leaves ICE pairs stuck FROZEN and the
+// probe never connects, which in auto mode repeats every 30s.
+function _isMdnsCandidate(candText) {
+    return /\.local\b/.test(candText) && /\btyp\s+host\b/.test(candText);
+}
+
 export class RtcMediaTransport {
     constructor(signaling, opts = {}) {
         this._signaling = signaling;
@@ -122,6 +129,9 @@ export class RtcMediaTransport {
         this._pc = pc;
         pc.onicecandidate = (e) => {
             if (e.candidate) {
+                // Skip browser mDNS host candidates (.local): the backend's
+                // aioice cannot resolve them. srflx/relay/host-ip still pass.
+                if (_isMdnsCandidate(e.candidate.candidate)) return;
                 try {
                     this._signaling.sendJson({
                         type: 'rtc-ice',

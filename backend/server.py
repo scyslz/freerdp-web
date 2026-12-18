@@ -544,7 +544,7 @@ async def handle_client(websocket: ServerConnection):
                             old.cancel()
                         async def _do_offer(sdp_text=sdp, cid=client_id, ws=websocket, oid=offer_id, k=key):
                             try:
-                                answer = await rtc_manager.handle_offer(cid, sdp_text, ws)
+                                answer = await rtc_manager.handle_offer(cid, sdp_text, ws, offer_id=oid)
                                 if answer:
                                     try:
                                         await ws.send(json.dumps({

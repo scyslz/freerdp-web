@@ -102,6 +102,10 @@ class RtcPendingSession:
     control_channel: Optional[Any] = None
     ready: asyncio.Event = None  # type: ignore
     last_seen: float = 0.0
+    # Cached answer for offer de-duplication: repeated identical offers must not
+    # tear down and rebuild the PC (that caused a close/renegotiate storm).
+    last_offer_sdp: Optional[str] = None
+    last_answer: Optional[str] = None
 
     def __post_init__(self):
         if self.ready is None:
@@ -214,7 +218,8 @@ class WebRTCManager:
             return ['rtc']
         return []
 
-    async def handle_offer(self, client_id: int, sdp: str, websocket, route: str = 'rtc') -> Optional[str]:
+    async def handle_offer(self, client_id: int, sdp: str, websocket,
+                           route: str = 'rtc', offer_id=None) -> Optional[str]:
         if not AIORTC_AVAILABLE:
             await websocket.send(json.dumps({
                 'type': 'error',
@@ -222,6 +227,17 @@ class WebRTCManager:
             }))
             return None
         route = _norm_route(route)
+        key = self._key(client_id, route)
+        # De-duplicate identical offers. In auto mode a background probe can
+        # fire repeatedly; rebuilding the PC for the same SDP each time closes
+        # the old session and races ICE candidates onto the wrong PC. If the
+        # existing session is still live, replay the cached answer instead.
+        sess = self._sessions.get(key)
+        if (sess is not None and sess.pc is not None
+                and getattr(sess.pc, 'connectionState', 'closed') != 'closed'
+                and sess.last_offer_sdp == sdp and sess.last_answer):
+            logger.debug(f"Client {client_id}: duplicate RTC offer {offer_id} ignored, replaying cached answer")
+            return sess.last_answer
         # Single PC per client: a retry replaces the old session.
         # Sessions stay alive after downgrade for instant re-switch.
         await self._close_session(client_id, route)
@@ -243,7 +259,8 @@ class WebRTCManager:
         else:
             pc = RTCPeerConnection()
         sess = RtcPendingSession(pc=pc, route=route)
-        self._sessions[self._key(client_id, route)] = sess
+        self._sessions[key] = sess
+        sess.last_offer_sdp = sdp
 
         @pc.on('datachannel')
         def on_datachannel(channel):
@@ -286,7 +303,8 @@ class WebRTCManager:
                 waited += 0.1
         except Exception:
             pass
-        return pc.localDescription.sdp
+        sess.last_answer = pc.localDescription.sdp
+        return sess.last_answer
 
     async def handle_remote_ice(self, client_id: int, candidate, route: str = 'rtc') -> None:
         sess = self._sessions.get(self._key(client_id, route))
@@ -299,8 +317,14 @@ class WebRTCManager:
                 pass
             return
         try:
+            # Browser mDNS host candidates carry a "<uuid>.local" address that
+            # aioice cannot resolve. Skip them defensively even if the frontend
+            # filter missed one, so we never add an unusable candidate.
+            cand_str = candidate.get('candidate', '') if isinstance(candidate, dict) else str(candidate)
+            if cand_str and '.local' in cand_str:
+                logger.debug(f"Client {client_id}: ignoring mDNS ICE candidate ({cand_str[:60]}…)")
+                return
             if isinstance(candidate, dict):
-                cand_str = candidate.get('candidate', '')
                 if not cand_str:
                     return
                 if candidate_from_sdp is not None:

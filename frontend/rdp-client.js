@@ -5818,6 +5818,14 @@ export class RDPClient {
         this._pendingRtc = rtc;
         const isMine = () => this._pendingRtc === rtc;
         const dropMine = () => { if (this._pendingRtc === rtc) this._pendingRtc = null; };
+        // A single failed dial can fire both onerror and onstate('failed').
+        // Count it only once so _rtcFailCount tracks attempts, not events.
+        let counted = false;
+        const noteOnce = (reason) => {
+            if (counted) return;
+            counted = true;
+            this._noteRtcFailed(reason);
+        };
         rtc.onmedia = (e) => {
             if (this._rtc === rtc && this._mediaPath === 'rtc') this._handleMessage(e);
         };
@@ -5831,7 +5839,10 @@ export class RDPClient {
                 if (isMine()) {
                     dropMine();
                     this._rtcDialing = null;
-                    if (!background) this._noteRtcFailed(st);
+                    // Count background failures too: otherwise auto mode never
+                    // reaches _rtcGiveUp and re-dials every 30s forever.
+                    if (!background) console.warn(`[RDPClient] RTC switch failed: ${st}`);
+                    noteOnce(st);
                 }
                 try { rtc.close(); } catch {}
             }
@@ -5840,7 +5851,8 @@ export class RDPClient {
             if (isMine()) {
                 dropMine();
                 this._rtcDialing = null;
-                if (!background) this._noteRtcFailed('error');
+                if (!background) console.warn('[RDPClient] RTC switch failed: transport error');
+                noteOnce('error');
             }
             try { rtc.close(); } catch {}
         };
@@ -5850,7 +5862,8 @@ export class RDPClient {
             if (isMine()) {
                 dropMine();
                 this._rtcDialing = null;
-                if (!background) this._noteRtcFailed(`start-error: ${e?.message || e}`);
+                if (!background) console.warn(`[RDPClient] RTC switch failed: start error: ${e?.message || e}`);
+                noteOnce(`start-error: ${e?.message || e}`);
             }
             try { rtc.close(); } catch {}
         }
@@ -6029,8 +6042,13 @@ export class RDPClient {
             return;
         }
         const s = this._routeStats.rtc;
+        // Keep the existing 30s cooldown based on the last *stats* update.
         if (s && Date.now() - s.updatedAt < this._routeIntervalMs) return;
         if (this._routeMode === 'ws') return;
+        // Once background probing has failed _rtcMaxRetries times, stop the
+        // periodic loop from re-dialing. Manual switchRoute('rtc') still clears
+        // _rtcGiveUp and probes in the foreground.
+        if (this._rtcGiveUp) return;
         this._probeRtc(true);
     }
 
